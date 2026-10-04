@@ -1,0 +1,27 @@
+#!/bin/sh
+COMMIT_MSG_FILE="$1"
+COMMIT_MSG=$(grep -v '^#' "$COMMIT_MSG_FILE")
+
+# The real-world production standard lowercase pattern
+PATTERN="^(feat|fix|docs|style|refactor|perf|test|build|ci|chore): "
+
+if ! echo "$COMMIT_MSG" | grep -qE "$PATTERN"; then
+    echo "❌ ERROR: Invalid commit message format!"
+    echo "=========================================================="
+    echo "Your message must start with a lowercase tag, colon, and a space."
+    echo "Example: feat: add dark mode toggle"
+    echo "=========================================================="
+    echo "💡 CHEAT SHEET - WHEN TO USE EACH TAG:"
+    echo "  feat:      Building something completely new for the user"
+    echo "  fix:       Repairing a bug, crash, or broken code"
+    echo "  refactor:  Cleaning or rewriting code (no feature or bug changes)"
+    echo "  perf:      Rewriting code specifically to make the app run faster"
+    echo "  style:     Fixing formatting (spaces, tabs, missing semicolons)"
+    echo "  docs:      Changing written text files like README.md or comments"
+    echo "  test:      Adding or repairing automated tests"
+    echo "  chore:     Routine chores (updating packages, bumping versions)"
+    echo "  ci / build: Modifying deployment workflows or Dockerfiles"
+    echo "=========================================================="
+    exit 1
+fi
+
