@@ -1,0 +1,19 @@
+services:
+  head:
+    build: .
+    command: ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0 --block
+    ports:
+      - "8265:8265"   # Ray dashboard
+      - "8000:8000"   # your FastAPI app
+    shm_size: "2gb"
+    volumes:
+      - .:/app
+
+  worker:
+    build: .
+    command: ray start --address=head:6379 --num-cpus=2 --block
+    depends_on:
+      - head
+    shm_size: "2gb"
+    volumes:
+      - .:/app
