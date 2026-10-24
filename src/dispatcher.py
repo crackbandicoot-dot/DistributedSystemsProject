@@ -1,71 +1,32 @@
 from __future__ import annotations
 
-import asyncio
-import subprocess
 from dataclasses import dataclass
-from typing import Any, Callable, Literal, TypedDict, TypeVar, cast
+from typing import Any, Callable, cast
+import itertools
+import time
+from dataclasses import dataclass, field
 
 import ray
 import ray.util.state
-from ray.exceptions import GetTimeoutError, RayError, RayTaskError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-
 from ray_types import NodeStateLike
 
-T = TypeVar("T")
-
-ErrorKind = Literal["app_error", "timeout", "node_error"]
-
-@dataclass(frozen=True, slots=True)
-class ShellResult:
-    code: int
-    stdout: str
-    stderr: str
+from outcomes import _map_outcome_sync, _map_outcome_async
+from results import _shell_ok, Result, ShellResult, T
+from tasks import _run_function, _run_shell
+from instance import Instance
 
 
-class DispatchError(Exception):
-    """Raised by Result.unwrap() when the call did not succeed."""
+_oneshot_counter = itertools.count()
 
-    def __init__(self, message: str, *, node_id: str, kind: ErrorKind | None = None) -> None:
-        super().__init__(message)
-        self.node_id = node_id
-        self.kind = kind
-
-
-@dataclass(frozen=True, slots=True)
-class Result[T]:                       # the answer to "did it work?"
-    ok: bool
-    node_id: str
-    value: T | None = None             # what the function/command returned
-    error: str | None = None
-    kind: ErrorKind | None = None      # "app_error" | "timeout" | "node_error"
-
-    def unwrap(self) -> T:
-        """Return the value, or raise if the call failed."""
-        if not self.ok:
-            raise DispatchError(self.error or "unknown error",
-                                node_id=self.node_id, kind=self.kind)
-        return cast(T, self.value)
-
-
-@ray.remote(max_retries=0)
-def _run_function(fn: Callable[..., T], args: tuple[Any, ...], kwargs: dict[str, Any]) -> T:
-    return fn(*args, **kwargs)
-
-
-@ray.remote(max_retries=0)
-def _run_shell(cmd: list[str], timeout: float) -> ShellResult:
-    p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    return ShellResult(p.returncode, p.stdout, p.stderr)
-
-
-def _shell_ok(value: ShellResult) -> bool:
-    return value.code == 0
-
+def _auto_id() -> str:
+    return f"oneshot-{next(_oneshot_counter)}"
 
 class Dispatcher:
     def __init__(self, address: str = "auto") -> None:
-        ray.init(address=address)
+        if not ray.is_initialized():
+            ray.init(address=address)
+        self._scheduling_overhead = 3.0     # Magic margin added to timeout.
 
     # --- cluster map ---
     def map(self) -> list[NodeStateLike]:
@@ -79,55 +40,40 @@ class Dispatcher:
         return next((n for n in self.map() if n.node_ip == ip), None)
 
     # --- tell one specific node to do something ---
-    def _submit(self, remote_fn: Any, node_id: str, *args: Any) -> Any:
+    def _remote_call(self, remote_fn: Any, node_id: str, *args: Any) -> Any:
         strategy = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
         return remote_fn.options(scheduling_strategy=strategy).remote(*args)
 
-    # --- shared outcome mapping (used by the sync and async paths) ---
-    @staticmethod
-    def _success(
-        node_id: str, value: Any, check: Callable[[Any], bool] | None
-    ) -> Result[Any]:
-        if check is not None and not check(value):
-            return Result(False, node_id, value, "command failed", "app_error")
-        return Result(True, node_id, value)
-
-    @staticmethod
-    def _failure(node_id: str, ref: Any, e: BaseException) -> Result[Any]:
-        if isinstance(e, RayTaskError):       # your code raised
-            return Result(False, node_id, error=str(e), kind="app_error")
-        if isinstance(e, (GetTimeoutError, TimeoutError)):  # no answer in time
-            ray.cancel(ref, force=True)
-            return Result(False, node_id, error="timeout", kind="timeout")
-        return Result(False, node_id, error=str(e), kind="node_error")  # RayError
-
-    # --- blocking wait ---
-    def _wait(
+    def submit(
         self,
-        ref: Any,
+        job_id: str,
         node_id: str,
-        timeout: float,
+        fn: Callable[..., T],
+        *args: Any,
         check: Callable[[Any], bool] | None = None,
-    ) -> Result[Any]:
-        try:
-            value = ray.get(ref, timeout=timeout)
-        except (RayTaskError, GetTimeoutError, RayError) as e:
-            return self._failure(node_id, ref, e)
-        return self._success(node_id, value, check)
+        **kwargs: Any,
+    ) -> Instance[T]:
+        ref = self._remote_call(_run_function, node_id, fn, args, kwargs)
+        return Instance(
+            job_id=job_id, node_id=node_id, ref=ref,
+            started_at=time.monotonic(), check=check,
+        )
 
-    # --- non-blocking wait: the event loop keeps running while we wait ---
-    async def _await(
-        self,
-        ref: Any,
-        node_id: str,
-        timeout: float,
-        check: Callable[[Any], bool] | None = None,
-    ) -> Result[Any]:
-        try:
-            value = await asyncio.wait_for(ref, timeout=timeout)
-        except (RayTaskError, TimeoutError, RayError) as e:
-            return self._failure(node_id, ref, e)
-        return self._success(node_id, value, check)
+    def submit_shell(
+        self, job_id: str, node_id: str, cmd: list[str], subprocess_timeout: float = 10
+    ) -> Instance[ShellResult]:
+        ref = self._remote_call(_run_shell, node_id, cmd, subprocess_timeout)
+        return Instance(
+            job_id=job_id, node_id=node_id, ref=ref,
+            started_at=time.monotonic(), check=_shell_ok,
+        )
+
+
+    def _wait(self, ref, node_id, timeout, check=None):
+        return _map_outcome_sync(node_id, ref, check, timeout)
+
+    async def _await(self, ref, node_id, timeout, check=None):
+        return await _map_outcome_async(node_id, ref, check, timeout)
 
     # --- python functions ---
     
@@ -143,8 +89,8 @@ class Dispatcher:
         Makes a  **Remote Blocking Call** to a function on a specific **node**. 
         Returns a Result object that indicates success or failure.
         """
-        ref = self._submit(_run_function, node_id, fn, args, kwargs)
-        return cast(Result[T], self._wait(ref, node_id, timeout))
+        return self.submit(_auto_id(), node_id, fn, *args, **kwargs).wait(timeout)
+
         
     async def arun(
        
@@ -159,26 +105,21 @@ class Dispatcher:
         Makes a  **NON-BLOCKING Remote  Call** to a function on a specific **node**. 
         Returns a Result object that indicates success or failure.
         """
-        ref = self._submit(_run_function, node_id, fn, args, kwargs)
-        return cast(Result[T], await self._await(ref, node_id, timeout))
+        return await self.submit(_auto_id(), node_id, fn, *args, **kwargs).await_(timeout)
 
     # --- shell commands ---
     def shell(self, node_id: str, cmd: list[str], timeout: float = 10) -> Result[ShellResult]:
         """Executes a  **Remote Shell Command** on a specific **node**. 
             Returns a Result object that indicates success or failure."""
-        ref = self._submit(_run_shell, node_id, cmd, timeout)
-        return cast(
-            Result[ShellResult],
-            self._wait(ref, node_id, timeout + 2, check=_shell_ok),
-        )
+        return self.submit_shell(
+            _auto_id(), node_id, cmd, subprocess_timeout=timeout
+        ).wait(timeout + self._scheduling_overhead)
 
     async def ashell(
         self, node_id: str, cmd: list[str], timeout: float = 10
     ) -> Result[ShellResult]:
         """Executes a  **NON-BLOCKING Remote Shell Command** on a specific **node**. 
             Returns a Result object that indicates success or failure."""
-        ref = self._submit(_run_shell, node_id, cmd, timeout)
-        return cast(
-            Result[ShellResult],
-            await self._await(ref, node_id, timeout + 2, check=_shell_ok),
-        )
+        return await self.submit_shell(
+            _auto_id(), node_id, cmd, subprocess_timeout=timeout
+        ).await_(timeout + self._scheduling_overhead)

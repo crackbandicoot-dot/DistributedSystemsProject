@@ -5,7 +5,8 @@ import pytest
 import ray
 from ray.cluster_utils import Cluster
 
-from dispatcher import DispatchError, Dispatcher, Result
+from results import DispatchError, Result 
+from dispatcher import Dispatcher
 
 NUM_WORKERS = 2
 
@@ -49,6 +50,8 @@ def test_find_by_ip(dispatcher: Dispatcher):
     assert dispatcher.find_by_ip(node.node_ip) is not None
     assert dispatcher.find_by_ip("203.0.113.254") is None
 
+def test_shell_timeout(dispatcher, workers):
+    assert dispatcher._scheduling_overhead > 0
 
 # ------------------------------ run (blocking) ------------------------------ #
 def test_run_success(dispatcher: Dispatcher, workers: list[str]):
@@ -227,6 +230,50 @@ def test_unwrap_raises():
 
     assert exc.value.node_id == "node-1"
     assert exc.value.kind == "node_error"
+
+##################################################################################
+
+async def test_submit_does_not_block(dispatcher, workers):
+    def nap(): import time; time.sleep(3)
+    start = time.monotonic()
+    inst = dispatcher.submit("t", workers[0], nap)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.5
+    inst.cancel()
+
+async def test_cancel_frees_the_worker(dispatcher, workers):
+    def nap(): import time; time.sleep(30)
+    def noop(): return 42
+
+    await dispatcher.arun(workers[0], noop)          # warm-up worker
+
+    inst = dispatcher.submit("cancel-me", workers[0], nap)
+    await asyncio.sleep(0.2)                          # good race
+    inst.cancel()
+
+    start = time.monotonic()
+    result = await dispatcher.arun(workers[0], noop, timeout=5)
+    elapsed = time.monotonic() - start
+
+    assert result.ok
+    assert elapsed < 2
+
+async def test_cancelled_kind(dispatcher, workers):
+    def nap(): import time; time.sleep(30)
+    inst = dispatcher.submit("c", workers[0], nap)
+    await asyncio.sleep(0.2)
+    inst.cancel()
+    result = inst.wait(timeout=5)
+    assert not result.ok
+    assert result.kind == "cancelled"
+
+def test_done_is_non_blocking(dispatcher, workers):
+    def noop(): return 1
+    inst = dispatcher.submit("d", workers[0], noop)
+    # right after submit, may or may not be ready; but done() must not block
+    t0 = time.monotonic()
+    _ = inst.done()
+    assert time.monotonic() - t0 < 0.5
 
 
 # Keep this one LAST: it kills a worker, so later tests would see one fewer node.
