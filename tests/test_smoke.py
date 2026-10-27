@@ -53,8 +53,8 @@ def test_local_task(local_ray):
 
 def test_local_actor(local_ray):
     counter = Counter.remote()
-    assert ray.get(counter.incr.remote()) == 1
-    assert ray.get(counter.incr.remote()) == 2
+    assert ray.get(counter.incr.remote()) == 1 # pyright: ignore[reportFunctionMemberAccess]
+    assert ray.get(counter.incr.remote()) == 2 # pyright: ignore[reportFunctionMemberAccess] #r
 
 
 @pytest.mark.cluster
