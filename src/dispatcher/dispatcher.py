@@ -9,12 +9,12 @@ from dataclasses import dataclass, field
 import ray
 import ray.util.state
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-from ray_types import NodeStateLike
 
-from outcomes import _map_outcome_sync, _map_outcome_async
-from results import _shell_ok, Result, ShellResult, T
-from tasks import _run_function, _run_shell
-from instance import Instance
+from .ray_types import NodeStateLike
+from .outcomes import _map_outcome_sync, _map_outcome_async
+from .results import _shell_ok, Result, ShellResult, T
+from .tasks import _run_function, _run_shell
+from .instance import Instance
 
 
 _oneshot_counter = itertools.count()

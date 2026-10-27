@@ -2,8 +2,8 @@ from typing import Any, cast
 from collections.abc import Callable
 from dataclasses import dataclass
 import ray
-from results import Result
-from outcomes import _map_outcome_sync, _map_outcome_async
+from .results import Result
+from .outcomes import _map_outcome_sync, _map_outcome_async
 
 import logging
 _log = logging.getLogger(__name__)
