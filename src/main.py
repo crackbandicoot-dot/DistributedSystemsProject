@@ -1,8 +1,13 @@
-from dispatcher import Dispatcher
-from typing import Dict
-import asyncio
+import ray
+import logging
 
-async def main():
-  await asyncio.sleep(1)
-  print("Starting dispatcher...")
-asyncio.run(main())
+from colored_formater import ColoredFormatter
+
+# Configure logging for the entire application here in the main entry point
+handler = logging.StreamHandler()
+handler.setFormatter(ColoredFormatter())
+logging.root.setLevel(logging.INFO)
+logging.root.handlers = [handler]
+
+logger = logging.getLogger(__name__)
+logger.info("Welcome to Ray")
