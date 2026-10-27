@@ -10,11 +10,10 @@ _log = logging.getLogger(__name__)
 
 @dataclass(frozen=True, slots=True)
 class Instance[T]:
-    """Handle de ciclo de vida de una tarea remota.
+    """Handles the cycle of life of a remote task
 
-    Envuelve el ObjectRef de Ray con el contexto que Ray no lleva:
-    job_id, node_id, started_at, check. El ObjectRef sigue siendo el
-    mecanismo de Ray; Instance es la capa de dominio encima.
+    Wraps the ObjectRef of Ray with the context that Ray does not have:
+    job_id, node_id, started_at, check.
     """
     job_id: str
     node_id: str
