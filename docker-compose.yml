@@ -1,10 +1,13 @@
 services:
   head:
     build: .
-    command: ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0 --block
+    command: >
+      bash -c "ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0
+      && uvicorn main:api --host 0.0.0.0 --port 8000"
+    privileged: true
     ports:
       - "8265:8265"   # Ray dashboard
-      - "8000:8000"   # your FastAPI app
+      - "8000:8000"   # FastAPI
     shm_size: "2gb"
     volumes:
       - .:/app
@@ -14,6 +17,7 @@ services:
     command: ray start --address=head:6379 --num-cpus=2 --block
     depends_on:
       - head
+    privileged: true
     shm_size: "2gb"
     volumes:
       - .:/app
