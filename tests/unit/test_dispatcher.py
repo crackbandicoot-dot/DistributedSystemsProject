@@ -5,7 +5,7 @@ import pytest
 import ray
 from ray.cluster_utils import Cluster
 
-from dispatcher import Dispatcher,DispatchError,Result
+from dispatching import Dispatcher,DispatchError,Result
 
 NUM_WORKERS = 2
 
