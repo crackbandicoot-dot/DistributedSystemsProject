@@ -1,21 +1,27 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, cast
 import itertools
 import time
-from dataclasses import dataclass, field
+from collections.abc import Callable
+from typing import Any, cast
 
 import ray
 import ray.util.state
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
-from ray_types import NodeStateLike
 
-from outcomes import _map_outcome_sync, _map_outcome_async
-from results import _shell_ok, Result, ShellResult, T
-from tasks import _run_function, _run_shell
+from domain import (
+    CommandPayload,
+    InstanceState,
+    JobInstance,
+    JobSpec,
+    PythonCallablePayload,
+    transition_instance,
+)
 from instance import Instance
-
+from outcomes import _map_outcome_async, _map_outcome_sync
+from ray_types import NodeStateLike
+from results import Result, ShellResult, T, _shell_ok
+from tasks import _run_command, _run_entrypoint, _run_function, _run_shell
 
 _oneshot_counter = itertools.count()
 
@@ -23,10 +29,16 @@ def _auto_id() -> str:
     return f"oneshot-{next(_oneshot_counter)}"
 
 class Dispatcher:
-    def __init__(self, address: str = "auto") -> None:
+    def __init__(
+        self,
+        address: str = "auto",
+        *,
+        command_allowlist: set[str] | None = None,
+    ) -> None:
         if not ray.is_initialized():
             ray.init(address=address)
         self._scheduling_overhead = 3.0     # Magic margin added to timeout.
+        self._command_allowlist = frozenset(command_allowlist or ())
 
     # --- cluster map ---
     def map(self) -> list[NodeStateLike]:
@@ -40,11 +52,90 @@ class Dispatcher:
         return next((n for n in self.map() if n.node_ip == ip), None)
 
     # --- tell one specific node to do something ---
-    def _remote_call(self, remote_fn: Any, node_id: str, *args: Any) -> Any:
+    def _remote_call(
+        self, remote_fn: Any, node_id: str, *args: Any, **task_options: Any
+    ) -> Any:
         strategy = NodeAffinitySchedulingStrategy(node_id=node_id, soft=False)
-        return remote_fn.options(scheduling_strategy=strategy).remote(*args)
+        return remote_fn.options(
+            scheduling_strategy=strategy, **task_options
+        ).remote(*args)
 
     def submit(
+        self,
+        spec: JobSpec,
+        instance: JobInstance,
+    ) -> Instance[Any]:
+        """Submit one already-created, already-assigned domain instance.
+
+        Replica counts and max_replicas_per_node are coordinator concerns; this
+        method validates the selected node and lets Ray enforce resource limits.
+        """
+        if instance.state not in {InstanceState.PENDING, InstanceState.RETRYING}:
+            raise ValueError("only pending or retrying JobInstances can be submitted")
+        if instance.node_id is None:
+            raise ValueError("JobInstance.node_id must be assigned before submission")
+
+        node = next(
+            (node for node in self.map() if node.node_id == instance.node_id), None
+        )
+        constraints = spec.constraints
+        if node is None or node.state != "ALIVE":
+            raise ValueError("assigned node is not alive in the Ray cluster")
+        if constraints.required_node_ids and node.node_id not in constraints.required_node_ids:
+            raise ValueError("assigned node is not in required_node_ids")
+        if node.node_id in constraints.excluded_node_ids:
+            raise ValueError("assigned node is excluded by placement constraints")
+        if any(
+            node.labels.get(key) != value
+            for key, value in constraints.required_labels.items()
+        ):
+            raise ValueError("assigned node does not satisfy required_labels")
+
+        payload = spec.payload
+        if isinstance(payload, CommandPayload):
+            if payload.argv[0] not in self._command_allowlist:
+                raise ValueError(
+                    f"command executable is not allowlisted: {payload.argv[0]!r}"
+                )
+            remote_fn = _run_command
+            args = (
+                payload.argv,
+                payload.environment,
+                payload.working_directory,
+                spec.timeout_seconds,
+            )
+            check = _shell_ok
+        elif isinstance(payload, PythonCallablePayload):
+            remote_fn = _run_entrypoint
+            args = (payload.entrypoint, payload.args, payload.kwargs)
+            check = None
+        else:
+            raise TypeError(f"unsupported JobSpec payload: {type(payload).__name__}")
+
+        resources = spec.resources
+        task_options: dict[str, Any] = {
+            "num_cpus": resources.cpu,
+            "num_gpus": resources.gpu,
+        }
+        if resources.memory_bytes is not None:
+            task_options["memory"] = resources.memory_bytes
+        if resources.custom:
+            task_options["resources"] = resources.custom
+
+        scheduled = transition_instance(instance, InstanceState.SCHEDULING)
+        ref = self._remote_call(remote_fn, instance.node_id, *args, **task_options)
+        submitted = scheduled.model_copy(update={"execution_id": ref.hex()})
+        return Instance(
+            job_id=str(instance.job_id),
+            node_id=instance.node_id,
+            ref=ref,
+            started_at=time.monotonic(),
+            check=check,
+            job_instance=submitted,
+            default_timeout=spec.timeout_seconds,
+        )
+
+    def submit_call(
         self,
         job_id: str,
         node_id: str,
@@ -53,6 +144,7 @@ class Dispatcher:
         check: Callable[[Any], bool] | None = None,
         **kwargs: Any,
     ) -> Instance[T]:
+        """Submit a low-level callable without a domain JobSpec."""
         ref = self._remote_call(_run_function, node_id, fn, args, kwargs)
         return Instance(
             job_id=job_id, node_id=node_id, ref=ref,
@@ -89,7 +181,7 @@ class Dispatcher:
         Makes a  **Remote Blocking Call** to a function on a specific **node**. 
         Returns a Result object that indicates success or failure.
         """
-        return self.submit(_auto_id(), node_id, fn, *args, **kwargs).wait(timeout)
+        return self.submit_call(_auto_id(), node_id, fn, *args, **kwargs).wait(timeout)
 
         
     async def arun(
@@ -105,7 +197,7 @@ class Dispatcher:
         Makes a  **NON-BLOCKING Remote  Call** to a function on a specific **node**. 
         Returns a Result object that indicates success or failure.
         """
-        return await self.submit(_auto_id(), node_id, fn, *args, **kwargs).await_(timeout)
+        return await self.submit_call(_auto_id(), node_id, fn, *args, **kwargs).await_(timeout)
 
     # --- shell commands ---
     def shell(self, node_id: str, cmd: list[str], timeout: float = 10) -> Result[ShellResult]:
