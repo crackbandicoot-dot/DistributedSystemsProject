@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "name": "thumbnail-batch",
+  "execution_mode": "batch",
+  "replicas": 8,
+  "payload": {
+    "kind": "command",
+    "argv": ["python", "-m", "media.thumbnail", "--input", "dataset/"],
+    "environment": {"LOG_LEVEL": "INFO"},
+    "working_directory": "/app"
+  },
+  "resources": {
+    "cpu": 1.0,
+    "gpu": 0.0,
+    "memory_bytes": 1073741824,
+    "custom": {}
+  },
+  "constraints": {
+    "required_node_ids": [],
+    "excluded_node_ids": [],
+    "required_labels": {"pool": "cpu"},
+    "max_replicas_per_node": 4
+  },
+  "retry_policy": {
+    "max_attempts": 3,
+    "initial_delay_seconds": 1.0,
+    "max_delay_seconds": 30.0,
+    "multiplier": 2.0,
+    "jitter": 0.2,
+    "retry_on": ["worker_lost", "timeout", "resource_unavailable"]
+  },
+  "timeout_seconds": 600.0,
+  "labels": {"team": "media", "environment": "batch"}
+}
