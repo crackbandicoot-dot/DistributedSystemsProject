@@ -1,5 +1,3 @@
-"""Resource requests and hard placement constraints for a Job."""
-
 from __future__ import annotations
 
 import re

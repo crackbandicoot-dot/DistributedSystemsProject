@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 import instance as instance_module
-from dispatcher import Dispatcher
+from dispatcher.dispatcher import Dispatcher
 from domain import (
     CommandPayload,
     InstanceState,
@@ -17,8 +17,8 @@ from domain import (
     PythonCallablePayload,
     ResourceRequirements,
 )
-from results import Result
-from tasks import _run_command, _run_entrypoint
+from dispatcher.results import Result
+from dispatcher.tasks import _run_command, _run_entrypoint
 
 
 class FakeObjectRef:

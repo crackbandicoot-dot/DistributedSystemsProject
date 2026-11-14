@@ -6,7 +6,7 @@ from typing import Any
 
 import ray
 
-from results import ShellResult, T
+from dispatcher.results import ShellResult, T
 
 
 @ray.remote(max_retries=0)

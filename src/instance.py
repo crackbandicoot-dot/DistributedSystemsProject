@@ -12,8 +12,8 @@ from domain import (
     JobInstance,
     transition_instance,
 )
-from outcomes import _map_outcome_async, _map_outcome_sync
-from results import Result
+from dispatcher.outcomes import _map_outcome_async, _map_outcome_sync
+from dispatcher.results import Result
 
 _log = logging.getLogger(__name__)
 

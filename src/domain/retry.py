@@ -1,5 +1,3 @@
-"""Retry policy and capped exponential backoff with bounded jitter."""
-
 from __future__ import annotations
 
 import random

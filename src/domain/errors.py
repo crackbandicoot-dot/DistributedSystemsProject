@@ -1,5 +1,3 @@
-"""Stable error taxonomy shared by the control plane and execution adapters."""
-
 from __future__ import annotations
 
 from datetime import datetime

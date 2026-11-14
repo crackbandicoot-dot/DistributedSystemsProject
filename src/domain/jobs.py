@@ -1,5 +1,3 @@
-"""Job, payload, and replica-instance schemas."""
-
 from __future__ import annotations
 
 import re

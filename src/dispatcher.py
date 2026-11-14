@@ -18,10 +18,10 @@ from domain import (
     transition_instance,
 )
 from instance import Instance
-from outcomes import _map_outcome_async, _map_outcome_sync
-from ray_types import NodeStateLike
-from results import Result, ShellResult, T, _shell_ok
-from tasks import _run_command, _run_entrypoint, _run_function, _run_shell
+from dispatcher.outcomes import _map_outcome_async, _map_outcome_sync
+from dispatcher.ray_types import NodeStateLike
+from dispatcher.results import Result, ShellResult, T, _shell_ok
+from dispatcher.tasks import _run_command, _run_entrypoint, _run_function, _run_shell
 
 _oneshot_counter = itertools.count()
 
