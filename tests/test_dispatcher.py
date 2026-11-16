@@ -5,7 +5,8 @@ import pytest
 import ray
 from ray.cluster_utils import Cluster
 
-from dispatcher import Dispatcher,DispatchError,Result
+from dispatcher.dispatcher import Dispatcher
+from dispatcher.results import DispatchError, Result
 
 NUM_WORKERS = 2
 
@@ -235,7 +236,7 @@ def test_unwrap_raises():
 async def test_submit_does_not_block(dispatcher, workers):
     def nap(): import time; time.sleep(3)
     start = time.monotonic()
-    inst = dispatcher.submit("t", workers[0], nap)
+    inst = dispatcher.submit_call("t", workers[0], nap)
     elapsed = time.monotonic() - start
     assert elapsed < 0.5
     inst.cancel()
@@ -246,7 +247,7 @@ async def test_cancel_frees_the_worker(dispatcher, workers):
 
     await dispatcher.arun(workers[0], noop)          # warm-up worker
 
-    inst = dispatcher.submit("cancel-me", workers[0], nap)
+    inst = dispatcher.submit_call("cancel-me", workers[0], nap)
     await asyncio.sleep(0.2)                          # good race
     inst.cancel()
 
@@ -259,7 +260,7 @@ async def test_cancel_frees_the_worker(dispatcher, workers):
 
 async def test_cancelled_kind(dispatcher, workers):
     def nap(): import time; time.sleep(30)
-    inst = dispatcher.submit("c", workers[0], nap)
+    inst = dispatcher.submit_call("c", workers[0], nap)
     await asyncio.sleep(0.2)
     inst.cancel()
     result = inst.wait(timeout=5)
@@ -268,7 +269,7 @@ async def test_cancelled_kind(dispatcher, workers):
 
 def test_done_is_non_blocking(dispatcher, workers):
     def noop(): return 1
-    inst = dispatcher.submit("d", workers[0], noop)
+    inst = dispatcher.submit_call("d", workers[0], noop)
     # right after submit, may or may not be ready; but done() must not block
     t0 = time.monotonic()
     _ = inst.done()

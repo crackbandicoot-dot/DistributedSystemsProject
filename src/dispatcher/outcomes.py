@@ -1,7 +1,7 @@
 import asyncio
 from collections.abc import Callable
 from typing import Any
-from .results import Result, ErrorKind
+from dispatcher.results import Result, ErrorKind
 from ray.exceptions import GetTimeoutError, RayError, RayTaskError, TaskCancelledError
 import ray
 
