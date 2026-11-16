@@ -17,7 +17,7 @@ from domain import (
     PythonCallablePayload,
     transition_instance,
 )
-from instance import Instance
+from dispatcher.instance import Instance
 from dispatcher.outcomes import _map_outcome_async, _map_outcome_sync
 from dispatcher.ray_types import NodeStateLike
 from dispatcher.results import Result, ShellResult, T, _shell_ok

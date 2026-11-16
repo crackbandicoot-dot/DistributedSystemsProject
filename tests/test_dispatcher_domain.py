@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-import instance as instance_module
+import dispatcher.instance as instance_module
 from dispatcher.dispatcher import Dispatcher
 from domain import (
     CommandPayload,
