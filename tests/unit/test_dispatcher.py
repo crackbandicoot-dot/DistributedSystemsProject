@@ -5,7 +5,7 @@ import pytest
 import ray
 from ray.cluster_utils import Cluster
 
-from dispatching import Dispatcher,DispatchError,Result
+from infra.dispatching import Dispatcher,DispatchError,Result
 
 NUM_WORKERS = 2
 
@@ -33,19 +33,19 @@ def dispatcher(cluster: Cluster) -> Dispatcher:
 
 @pytest.fixture(scope="module")
 def workers(dispatcher: Dispatcher) -> list[str]:
-    return [n.node_id for n in dispatcher.map() if not n.is_head_node]
+    return [n.node_id for n in dispatcher.nodes_info() if not n.is_head_node]
 
 #########################################################################################
 
 def test_map_sees_head_and_workers(dispatcher: Dispatcher, workers: list[str]):
-    nodes = dispatcher.map()
+    nodes = dispatcher.nodes_info()
     assert len(nodes) == NUM_WORKERS + 1
     assert sum(n.is_head_node for n in nodes) == 1
     assert len(workers) == NUM_WORKERS
 
 
 def test_find_by_ip(dispatcher: Dispatcher):
-    node = dispatcher.map()[0]
+    node = dispatcher.nodes_info()[0]
     assert dispatcher.find_by_ip(node.node_ip) is not None
     assert dispatcher.find_by_ip("203.0.113.254") is None
 

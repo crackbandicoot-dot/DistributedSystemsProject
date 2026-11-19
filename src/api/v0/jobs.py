@@ -1,11 +1,11 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Optional
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Request, status
 
-from scheduling import Scheduler
-from shared.jobs import Job, JobSubmission
+from services.scheduling import Scheduler
+from core.models.jobs import Job, JobSubmission
 
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
@@ -22,12 +22,12 @@ async def submit_job(
     submission: JobSubmission,
     scheduler: SchedulerDep,
 ) -> UUID:
-    return scheduler.accept_job(submission)
+    return scheduler.accept_submission(submission)
 
 
 @router.get("/{job_id}", response_model=Job)
 async def get_job(
     job_id: UUID,
     scheduler: SchedulerDep,
-) -> Job:
+) -> Optional[Job]:
     return scheduler.check_job(job_id)
