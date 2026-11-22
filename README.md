@@ -28,3 +28,7 @@ docker compose down
 ```
 
 Ray dashboard: http://localhost:8265
+
+## Documentation
+
+- [Domain models and contracts](docs/domain-contracts.md)

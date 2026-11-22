@@ -1,17 +1,54 @@
 import asyncio
+import os
 import time
+from types import SimpleNamespace
+from typing import cast
 
 import pytest
 import ray
 from ray.cluster_utils import Cluster
 
-from infra.dispatching import Dispatcher,DispatchError,Result
+from core.dtos.jobs import JobSubmission
+from infra.dispatching import Dispatcher
 
 NUM_WORKERS = 2
 
 ################################ BOILERPLATE ################################
 @pytest.fixture(scope="module")
-def cluster():
+def fake_docker(tmp_path_factory: pytest.TempPathFactory):
+    """
+    Replace the real `docker` binary with a shim so the tests need neither a
+    docker daemon nor a pulled image.
+
+    The shim rewrites the arguments it is invoked with:
+
+        docker run --rm IMAGE CMD ARG...   ->   CMD ARG...
+
+    How the rewrite works: `shift 3` discards the first three positional
+    parameters (`$1=run`, `$2=--rm`, `$3=IMAGE`), so afterwards `$@` holds
+    exactly `CMD ARG...`; `exec` then replaces the shim with that command.
+
+    `tmp_path_factory` (not `tmp_path`) is used because the fixture is
+    module-scoped: `tmp_path` is function-scoped and would not be usable here.
+    """
+    # 1. Build a fake `docker` on disk that exec's the command verbatim.
+    fake_bin = tmp_path_factory.mktemp("fakebin")
+    docker_shim = fake_bin / "docker"
+    docker_shim.write_text(
+        "#!/bin/sh\n"
+        "shift 3\n"      # drop `run`, `--rm`, and the image name
+        'exec "$@"\n'    # run the remaining `CMD ARG...` in this process
+    )
+    docker_shim.chmod(0o755)
+
+    # 2. Prepend it to PATH for the whole module, restoring on teardown.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+        yield
+
+
+@pytest.fixture(scope="module")
+def cluster(fake_docker):
     # Same shape as docker-compose: a head with 0 CPUs plus N workers,
     # all as separate processes on this machine.
     c = Cluster(
@@ -28,179 +65,97 @@ def cluster():
 @pytest.fixture(scope="module")
 def dispatcher(cluster: Cluster) -> Dispatcher:
     # Dispatcher calls ray.init() itself, so it is created only once.
-    return Dispatcher(address=cluster.address) # pyright: ignore[reportArgumentType]
+    return Dispatcher(address=cluster.address)  # pyright: ignore[reportArgumentType]
 
 
 @pytest.fixture(scope="module")
 def workers(dispatcher: Dispatcher) -> list[str]:
     return [n.node_id for n in dispatcher.nodes_info() if not n.is_head_node]
 
+
+def make_job(*command: str, image: str = "alpine:latest") -> JobSubmission:
+    # execute_job only reads docker_image_name and command, so a stand-in avoids
+    # depending on the other required fields of JobSubmission.
+    return cast(
+        JobSubmission,
+        SimpleNamespace(docker_image_name=image, command=list(command)),
+    )
+
 #########################################################################################
 
-def test_map_sees_head_and_workers(dispatcher: Dispatcher, workers: list[str]):
+# ------------------------------- nodes_info --------------------------------- #
+def test_nodes_info_sees_head_and_workers(dispatcher: Dispatcher, workers: list[str]):
     nodes = dispatcher.nodes_info()
     assert len(nodes) == NUM_WORKERS + 1
     assert sum(n.is_head_node for n in nodes) == 1
     assert len(workers) == NUM_WORKERS
 
 
-def test_find_by_ip(dispatcher: Dispatcher):
-    node = dispatcher.nodes_info()[0]
-    assert dispatcher.find_by_ip(node.node_ip) is not None
-    assert dispatcher.find_by_ip("203.0.113.254") is None
-
-def test_shell_timeout(dispatcher, workers):
-    assert dispatcher._scheduling_overhead > 0
-
-# ------------------------------ run (blocking) ------------------------------ #
-def test_run_success(dispatcher: Dispatcher, workers: list[str]):
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    result = dispatcher.run(workers[0], add, 2, 3)
-
-    assert result.ok
-    assert result.value == 5
-    assert result.node_id == workers[0]
+def test_nodes_info_maps_resources(dispatcher: Dispatcher):
+    workers = [n for n in dispatcher.nodes_info() if not n.is_head_node]
+    for n in workers:
+        assert n.state == "ALIVE"
+        assert n.resources_total["CPU_MILICORES"] == 1000
+        assert n.resources_total["RAM_BYTES"] > 0
 
 
-def test_run_lands_on_the_requested_node(dispatcher: Dispatcher, workers: list[str]):
-    def where() -> str:
-        import ray
-        return ray.get_runtime_context().get_node_id()
+# ------------------------------- execute_job -------------------------------- #
+async def test_execute_job_success(dispatcher: Dispatcher, workers: list[str]):
+    status, outcome = await dispatcher.execute_job(
+        make_job("echo", "hello"), workers[0], timeout_seconds=10
+    )
 
-    # Targeting each worker in turn must run on exactly that worker.
-    for node_id in workers:
-        result = dispatcher.run(node_id, where)
-        assert result.ok
-        assert result.value == node_id
-
-
-def test_run_app_error(dispatcher: Dispatcher, workers: list[str]):
-    def boom() -> None:
-        raise ValueError("kaboom")
-
-    result = dispatcher.run(workers[0], boom)
-
-    assert not result.ok
-    assert result.kind == "app_error"
-    assert result.error is not None and "kaboom" in result.error
+    assert status == "completed"
+    assert outcome.status_code == 0
+    assert outcome.result is not None
+    assert outcome.result.strip() == "hello"
+    assert outcome.error is None
 
 
-def test_run_timeout(dispatcher: Dispatcher, workers: list[str]):
-    def slow() -> None:
-        import time
-        time.sleep(30)
+async def test_execute_job_nonzero_exit(dispatcher: Dispatcher, workers: list[str]):
+    status, outcome = await dispatcher.execute_job(
+        make_job("sh", "-c", "echo oops >&2; exit 3"), workers[1], timeout_seconds=10
+    )
 
-    result = dispatcher.run(workers[0], slow, timeout=1)
-
-    assert not result.ok
-    assert result.kind == "timeout"
-
-
-# ----------------------------- shell (blocking) ----------------------------- #
-def test_shell_success(dispatcher: Dispatcher, workers: list[str]):
-    result = dispatcher.shell(workers[1], ["echo", "hello"])
-
-    assert result.ok
-    assert result.unwrap().stdout.strip() == "hello"
+    assert status == "failed"
+    assert outcome.status_code == 3
+    assert outcome.error is not None and "oops" in outcome.error
 
 
-def test_shell_nonzero_exit(dispatcher: Dispatcher, workers: list[str]):
-    result = dispatcher.shell(workers[1], ["sh", "-c", "exit 3"])
+async def test_execute_job_timeout(dispatcher: Dispatcher, workers: list[str]):
+    start = time.monotonic()
+    status, outcome = await dispatcher.execute_job(
+        make_job("sleep", "30"), workers[0], timeout_seconds=1
+    )
+    elapsed = time.monotonic() - start
 
-    assert not result.ok
-    assert result.kind == "app_error"
-    assert result.value is not None and result.value.code == 3
-
-
-# ------------------------------- run (async) -------------------------------- #
-async def test_arun_success(dispatcher: Dispatcher, workers: list[str]):
-    def add(a: int, b: int) -> int:
-        return a + b
-
-    result = await dispatcher.arun(workers[0], add, 2, 3)
-
-    assert result.ok
-    assert result.value == 5
-    assert result.node_id == workers[0]
-
-
-async def test_arun_lands_on_the_requested_node(dispatcher: Dispatcher, workers: list[str]):
-    def where() -> str:
-        import ray
-        return ray.get_runtime_context().get_node_id()
-
-    for node_id in workers:
-        result = await dispatcher.arun(node_id, where)
-        assert result.ok
-        assert result.value == node_id
-
-
-async def test_arun_app_error(dispatcher: Dispatcher, workers: list[str]):
-    def boom() -> None:
-        raise ValueError("kaboom")
-
-    result = await dispatcher.arun(workers[0], boom)
-
-    assert not result.ok
-    assert result.kind == "app_error"
-    assert result.error is not None and "kaboom" in result.error
-
-
-async def test_arun_timeout(dispatcher: Dispatcher, workers: list[str]):
-    def slow() -> None:
-        import time
-        time.sleep(30)
-
-    result = await dispatcher.arun(workers[0], slow, timeout=1)
-
-    assert not result.ok
-    assert result.kind == "timeout"
-
-
-# ------------------------------ shell (async) ------------------------------- #
-async def test_ashell_success(dispatcher: Dispatcher, workers: list[str]):
-    result = await dispatcher.ashell(workers[1], ["echo", "hello"])
-
-    assert result.ok
-    assert result.unwrap().stdout.strip() == "hello"
-
-
-async def test_ashell_nonzero_exit(dispatcher: Dispatcher, workers: list[str]):
-    result = await dispatcher.ashell(workers[1], ["sh", "-c", "exit 3"])
-
-    assert not result.ok
-    assert result.kind == "app_error"
-    assert result.value is not None and result.value.code == 3
+    assert status == "failed"
+    assert outcome.status_code == -1
+    assert outcome.error  # not None, not empty
+    assert elapsed < 10
 
 
 # --------------------------- async really overlaps --------------------------- #
-async def test_arun_overlaps_across_nodes(dispatcher: Dispatcher, workers: list[str]):
-    def nap() -> None:
-        import time
-        time.sleep(3)
-
-    def noop() -> None:
-        pass
-
+async def test_execute_job_overlaps_across_nodes(dispatcher: Dispatcher, workers: list[str]):
     # Warm-up so worker process startup doesn't count in the timing.
-    await asyncio.gather(*(dispatcher.arun(n, noop) for n in workers))
+    await asyncio.gather(
+        *(dispatcher.execute_job(make_job("true"), n, timeout_seconds=10) for n in workers)
+    )
 
     start = time.monotonic()
-    results = await asyncio.gather(*(dispatcher.arun(n, nap) for n in workers))
+    results = await asyncio.gather(
+        *(dispatcher.execute_job(make_job("sleep", "2"), n, timeout_seconds=10) for n in workers)
+    )
     elapsed = time.monotonic() - start
 
-    assert all(r.ok for r in results)
-    # Sequential would take >= 3s * NUM_WORKERS = 6s; concurrent takes about 3s.
-    assert elapsed < 3 * NUM_WORKERS - 0.5
+    assert all(status == "completed" for status, _ in results)
+    # Sequential would take >= 2s * NUM_WORKERS = 4s; concurrent takes about 2s.
+    assert elapsed < 2 * NUM_WORKERS - 0.5
 
 
-async def test_arun_does_not_block_the_event_loop(dispatcher: Dispatcher, workers: list[str]):
-    def nap() -> None:
-        import time
-        time.sleep(2)
-
+async def test_execute_job_does_not_block_the_event_loop(
+    dispatcher: Dispatcher, workers: list[str]
+):
     ticks = 0
 
     async def ticker() -> None:
@@ -211,68 +166,15 @@ async def test_arun_does_not_block_the_event_loop(dispatcher: Dispatcher, worker
 
     task = asyncio.create_task(ticker())
     try:
-        result = await dispatcher.arun(workers[0], nap)
+        status, _ = await dispatcher.execute_job(
+            make_job("sleep", "2"), workers[0], timeout_seconds=10
+        )
     finally:
         task.cancel()
 
-    assert result.ok
+    assert status == "completed"
     # A blocked loop would have ticked ~0 times during the 2s wait.
     assert ticks >= 10
-
-
-# --------------------------------- Result ----------------------------------- #
-def test_unwrap_raises():
-    result: Result[int] = Result(False, "node-1", error="nope", kind="node_error")
-
-    with pytest.raises(DispatchError) as exc:
-        result.unwrap()
-
-    assert exc.value.node_id == "node-1"
-    assert exc.value.kind == "node_error"
-
-##################################################################################
-
-async def test_submit_does_not_block(dispatcher, workers):
-    def nap(): import time; time.sleep(3)
-    start = time.monotonic()
-    inst = dispatcher.submit("t", workers[0], nap)
-    elapsed = time.monotonic() - start
-    assert elapsed < 0.5
-    inst.cancel()
-
-async def test_cancel_frees_the_worker(dispatcher, workers):
-    def nap(): import time; time.sleep(30)
-    def noop(): return 42
-
-    await dispatcher.arun(workers[0], noop)          # warm-up worker
-
-    inst = dispatcher.submit("cancel-me", workers[0], nap)
-    await asyncio.sleep(0.2)                          # good race
-    inst.cancel()
-
-    start = time.monotonic()
-    result = await dispatcher.arun(workers[0], noop, timeout=5)
-    elapsed = time.monotonic() - start
-
-    assert result.ok
-    assert elapsed < 2
-
-async def test_cancelled_kind(dispatcher, workers):
-    def nap(): import time; time.sleep(30)
-    inst = dispatcher.submit("c", workers[0], nap)
-    await asyncio.sleep(0.2)
-    inst.cancel()
-    result = inst.wait(timeout=5)
-    assert not result.ok
-    assert result.kind == "cancelled"
-
-def test_done_is_non_blocking(dispatcher, workers):
-    def noop(): return 1
-    inst = dispatcher.submit("d", workers[0], noop)
-    # right after submit, may or may not be ready; but done() must not block
-    t0 = time.monotonic()
-    _ = inst.done()
-    assert time.monotonic() - t0 < 0.5
 
 
 # Keep this one LAST: it kills a worker, so later tests would see one fewer node.
@@ -284,9 +186,10 @@ async def test_dead_node_is_reported(
     victim_node = next(n for n in cluster.worker_nodes if n.node_id == victim)
     cluster.remove_node(victim_node)
 
-    sync_result = dispatcher.run(victim, lambda: 1, timeout=5)
-    async_result = await dispatcher.arun(victim, lambda: 1, timeout=5)
+    status, outcome = await dispatcher.execute_job(
+        make_job("true"), victim, timeout_seconds=2
+    )
 
-    for result in (sync_result, async_result):
-        assert not result.ok
-        assert result.kind in ("node_error", "timeout")
+    assert status == "failed"
+    assert outcome.status_code == -1
+    assert outcome.error

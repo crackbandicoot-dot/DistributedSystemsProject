@@ -1,3 +1,4 @@
+
 ---
 
 ## `jobctl --help`
@@ -9,11 +10,11 @@ Control CLI for the job orchestrator.
 
 Commands:
   submit    Submit a new job
-  list      List jobs
+  list(ls)      List jobs
   status    Show detailed state of one job
   scale     Change the desired number of instances of a job
   delete    Delete a job
-  nodes     List registered worker nodes
+  nodes     nodes control
 
 Flags:
   -h, --help    Show help for jobctl or a subcommand
@@ -42,7 +43,6 @@ Flags:
   --replicas N        Desired number of instances (default: 1)
   --cpu MILLICORES    CPU per instance, e.g. 500 (default: 0)
   --memory SIZE       Memory per instance, e.g. 256Mi (default: 0)
-  --node NODE_ID      Placement constraint: pin instances to one node
   -h, --help          Show help
 
 On success, prints the new job ID (one line, stdout).
@@ -52,14 +52,12 @@ Exit code 0 on accepted, non-zero otherwise.
 Notes on why this is enough:
 - `--replicas` + `--cpu` + `--memory` + `--node` covers "desired number of instances, resource requirements, and optional placement constraints."
 - `--` is the standard CLI way to hand a list of strings through; empty list = image default. No quoting games.
-- No `--name`. Auto-ID removes a whole class of uniqueness/lookup code from the control plane and the CLI.
-
 ---
 
-## `jobctl list --help`
+## `jobctl list(ls) --help`
 
 ```
-Usage: jobctl list
+Usage: jobctl list(ls)
 
 List all jobs with their desired vs. observed instance counts.
 
@@ -72,7 +70,7 @@ Columns:
 ```
 
 Read-only. No flags. Filtering can come later if you ever need it.
-
+ls can be used as an alias
 ---
 
 ## `jobctl status --help`
@@ -109,6 +107,7 @@ Usage: jobctl scale JOB_ID --replicas N
 
 Update the desired number of instances for an existing job.
 The reconciler will start or stop instances to match.
+If N=0, that is equivalent to remove the job
 
 Flags:
   --replicas N   New desired instance count (required)
@@ -119,31 +118,19 @@ This is the only "mutation of an existing job" verb. It's exactly the spec's "us
 
 ---
 
-## `jobctl delete --help`
+## `jobctl nodes list(ls) --help`
 
 ```
-Usage: jobctl delete JOB_ID
-
-Delete a job. Its instances are stopped and the job is removed
-from the desired state.
-```
-
----
-
-## `jobctl nodes --help`
-
-```
-Usage: jobctl nodes
+Usage: jobctl nodes list(ls)
 
 List registered worker nodes with their capacity and current allocation.
 
 Columns:
   ID        Node ID
-  STATE     ready | unreachable
-  CPU       allocated / total (millicores)
+  STATE     available | cleaning | unavailable
+  CPU       allocated / total (milicores)
   MEMORY    allocated / total
   INSTANCES number of instances scheduled on this node
 ```
 
 Read-only. Registration itself is done by the worker agent talking to the control plane, not by `jobctl`. This command exists so you can *demo* the "registration of worker nodes / detection of node failures" features without a second tool.
-
