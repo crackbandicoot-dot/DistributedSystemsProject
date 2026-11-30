@@ -1,6 +1,6 @@
 #!/bin/fish
 curl -X 'POST' \
-  'http://localhost:8000/api/v1/jobs' \
+  'http://localhost:8000/api/v0/jobs' \
   -H 'accept: */*' \
   -H 'Content-Type: application/json' \
   -d '{
