@@ -3,7 +3,8 @@ FROM python:3.12-slim
 WORKDIR /app
 ENV PYTHONPATH=/app/src \
     PYTHONUNBUFFERED=1 \
-    DOCKER_TLS_CERTDIR=""
+    DOCKER_TLS_CERTDIR="" \
+    DATABASE_URL=sqlite:////data/app.db
 
 # Install the full Docker daemon + CLI from Docker's official apt repo
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -24,5 +25,9 @@ COPY . .
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+
+# Persistent storage for the SQLite database
+RUN mkdir -p /data
+VOLUME /data
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
