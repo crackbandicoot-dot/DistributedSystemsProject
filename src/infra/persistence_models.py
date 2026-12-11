@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, ForeignKey, Integer, String, Text, create_engine
+from sqlalchemy import JSON, ForeignKey, Integer, String, Text, create_engine, event
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 
 
@@ -46,5 +46,16 @@ def make_session_factory(url: str = "sqlite:///data.db") -> sessionmaker[Session
     """Builds the engine, creates the tables if missing and returns a session factory."""
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine = create_engine(url, connect_args=connect_args)
+
+    if url.startswith("sqlite"):
+        # WAL lets the API read/write while the tick writes; busy_timeout makes a
+        # contended write wait instead of failing with "database is locked".
+        @event.listens_for(engine, "connect")
+        def _sqlite_pragmas(dbapi_conn, _record):
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA busy_timeout=10000")
+            cur.close()
+
     Base.metadata.create_all(engine)
     return sessionmaker(bind=engine, expire_on_commit=False)

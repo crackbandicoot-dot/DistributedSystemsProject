@@ -1,6 +1,5 @@
 #Triggers
 #TODO Remove all unit of works stuff and clarify is to avoid the N queries problem
-#TODO Make Start and Cancel methods concurrent safe
 from logging import getLogger
 logger = getLogger(__name__)
 from core.ports.repos import InstanceRepo,NodeRepo,SubmissionRepo,UnitOfWork
@@ -80,7 +79,8 @@ class EventManager:
         if stored_instance.node_id:
             stored_node = self.nodes.get_by_id(stored_instance.node_id)
             assert stored_node
-            stored_submission = self.submissions.get_by_id(instance.submission_id)
+            #The reported instance carries a placeholder submission_id, so use the stored one
+            stored_submission = self.submissions.get_by_id(stored_instance.submission_id)
             assert stored_submission
             stored_node.release_resources(stored_submission)
             self.nodes.update(stored_node)
@@ -163,4 +163,3 @@ class EventManager:
 
         self.unit_of_work.save()
         logger.info(f"Node {stored_node} is put in quarantine")
-        

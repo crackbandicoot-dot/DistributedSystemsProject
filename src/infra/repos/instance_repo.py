@@ -50,9 +50,21 @@ class SqlAlchemyInstanceRepo:
         self._session.add(instance_to_row(instance))
 
     def requeue_with_node_id(self, node_id: str) -> None:
-        """Sets state to 'pending' and node_id to NULL for every instance on that node."""
+        """Sets state to 'pending' and node_id to NULL for every instance occupying that node.
+
+        Finished and canceled instances are history and must not be resurrected.
+        A canceling instance died with the node, so its cancellation is complete.
+        """
         self._session.execute(
             update(InstanceRow)
-            .where(InstanceRow.node_id == node_id)
+            .where(
+                InstanceRow.node_id == node_id,
+                InstanceRow.state.in_(("starting", "running")),
+            )
             .values(node_id=None, state="pending")
+        )
+        self._session.execute(
+            update(InstanceRow)
+            .where(InstanceRow.node_id == node_id, InstanceRow.state == "canceling")
+            .values(state="canceled")
         )

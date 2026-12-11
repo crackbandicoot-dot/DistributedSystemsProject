@@ -10,6 +10,8 @@ from logging import getLogger
 
 logger = getLogger(__name__)
 
+CANCEL_ORDER = ('pending', 'starting', 'running')  # cheapest to cancel first
+
 
 class  Orchestrator:
     def __init__(self,
@@ -35,8 +37,31 @@ class  Orchestrator:
        self.events = event_manager
     
        await self.reconcile()
+       self.reconcile_replicas()
        await self.resend_signals()
        self.schedule()
+
+    def reconcile_replicas(self)->None:
+        """Converge the number of live instances of each submission to its desired_instances.
+        Level-triggered: it compares counts every tick, so it is safe against repeated or missed API calls."""
+        for submission in self.submissions.get_all():
+            instances = self.instances.get_by_submission_id(submission.id)
+            counted = [i for i in instances if i.state not in ('canceling', 'canceled')]
+            diff = len(counted) - submission.desired_instances
+
+            if diff < 0:
+                for _ in range(-diff):
+                    self.instances.create(Instance(submission_id=submission.id))
+            elif diff > 0:
+                victims = sorted(
+                    (i for i in counted if i.state in CANCEL_ORDER),
+                    key=lambda i: CANCEL_ORDER.index(i.state),
+                )[:diff]
+                for victim in victims:
+                    if victim.state == 'pending':
+                        self.events.on_canceled(victim)   # nothing exists yet, just drop it
+                    else:
+                        self.events.on_canceling(victim)  # resend_signals omits it, the agent stops it
 
     def schedule(self)->None:
         for instance in self.instances.get_in_state('pending'): 
@@ -117,6 +142,9 @@ class  Orchestrator:
         for instance in self.instances.get_by_node_id(node_id):
             real_instance = instance_report.get(instance.id,None)
             if not real_instance:
+                #A cancel that landed while `docker run` was in flight leaves no container behind
+                if instance.state == 'canceling':
+                    self.events.on_canceled(instance)
                 continue
             
             if instance.state == 'starting' and real_instance.state=='running':

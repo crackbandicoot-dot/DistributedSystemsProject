@@ -103,18 +103,9 @@ class JobsService:
         job_id: str,
         update: UpdatedDesiredInstances
     ) ->bool:
-    
+        # The API only records the intent. The orchestrator tick is the only
+        # writer of instances and converges them to desired_instances.
         if submission:= self.submissions.get_by_id(job_id):
-            if update.desired_instances > submission.desired_instances:
-                #Create new instances
-                for _ in range(update.desired_instances - submission.desired_instances):
-                    instance = Instance(submission_id=submission.id)
-                    self.instances.create(instance)
-
-            elif update.desired_instances < submission.desired_instances:
-                #TODO Cancel instances carefully to avoid a race condition with scheduler
-                raise NotImplementedError()
-
             submission.desired_instances = update.desired_instances
             self.submissions.update(submission)
             self.unit_of_work.save()
