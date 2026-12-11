@@ -122,3 +122,15 @@ Diagnostic response:
 
 Return `LeadershipProtocol.status()`. This is for diagnostics and health
 checks, not a way to establish write authority.
+
+## Test strategy before HTTP wiring
+
+`tests/unit/test_raft_election.py` uses a mock store and mock peer network.
+The transport routes RPCs directly to peer methods, replacing HTTP while
+keeping terms, elections, and quorum behavior under test. Once the FastAPI
+router exists, add separate ASGI contract tests for request validation,
+response schemas, and delegation; keep election unit tests socket- and
+Docker-free.
+
+Membership is static in this slice. Dynamic membership, snapshots, log
+replication, durable SQLite storage, and quorum commit remain future work.

@@ -1,0 +1,282 @@
+from __future__ import annotations
+
+import pytest
+
+from consensus import (
+    AppendEntriesRequest,
+    PersistentRaftState,
+    RaftConfig,
+    RaftElection,
+    RaftRole,
+    VoteRequest,
+)
+
+
+class FakeClock:
+    """Controllable monotonic clock for deterministic timeout tests."""
+
+    def __init__(self) -> None:
+        self.value = 10.0
+
+    def __call__(self) -> float:
+        return self.value
+
+
+class MockStore:
+    """In-memory hard-state store that records persistence calls."""
+
+    def __init__(self, state: PersistentRaftState | None = None) -> None:
+        self.state = state or PersistentRaftState()
+        self.saved: list[tuple[int, str | None]] = []
+
+    async def load(self) -> PersistentRaftState:
+        return self.state
+
+    async def save_hard_state(self, term: int, voted_for: str | None) -> None:
+        self.saved.append((term, voted_for))
+        self.state = PersistentRaftState(
+            term,
+            voted_for,
+            self.state.last_log_index,
+            self.state.last_log_term,
+        )
+
+
+class MockNetwork:
+    """In-process peer registry that replaces HTTP endpoints in unit tests."""
+
+    def __init__(self) -> None:
+        self.members: dict[str, RaftElection] = {}
+        self.blocked: set[tuple[str, str]] = set()
+
+    def transport(self, source: str) -> MockTransport:
+        return MockTransport(self, source)
+
+
+class MockTransport:
+    """Route peer RPCs directly to members, or simulate a network failure."""
+
+    def __init__(self, network: MockNetwork, source: str) -> None:
+        self.network = network
+        self.source = source
+
+    async def request_vote(self, peer_id: str, request: VoteRequest):
+        if (self.source, peer_id) in self.network.blocked:
+            # A blocked link models a peer that cannot contribute a vote.
+            raise OSError("peer unavailable")
+        return await self.network.members[peer_id].receive_request_vote(request)
+
+    async def append_entries(self, peer_id: str, request: AppendEntriesRequest):
+        if (self.source, peer_id) in self.network.blocked:
+            # Heartbeats use the same failure model as vote requests.
+            raise OSError("peer unavailable")
+        return await self.network.members[peer_id].receive_append_entries(request)
+
+
+def make_member(
+    network: MockNetwork,
+    member_id: str,
+    peers: tuple[str, ...],
+    store: MockStore | None = None,
+    clock= lambda: 10.0,
+) -> tuple[RaftElection, MockStore]:
+    """Register a participant and its mock transport in the test network."""
+    member_store = store or MockStore()
+    member = RaftElection(
+        RaftConfig(member_id, peers, rpc_timeout=0.05),
+        member_store,
+        network.transport(member_id),
+        clock=clock,
+        random_uniform=lambda low, high: low,
+    )
+    network.members[member_id] = member
+    return member, member_store
+
+
+async def start_all(*members: RaftElection) -> None:
+    for member in members:
+        await member.start()
+
+
+async def stop_all(*members: RaftElection) -> None:
+    for member in members:
+        await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_candidate_becomes_leader_with_majority() -> None:
+    network = MockNetwork()
+    a, _ = make_member(network, "a", ("b", "c"))
+    b, _ = make_member(network, "b", ("a", "c"))
+    c, _ = make_member(network, "c", ("a", "b"))
+    await start_all(a, b, c)
+    try:
+        assert await a.campaign()
+        assert a.status().role is RaftRole.LEADER
+        assert a.status().current_term == 1
+    finally:
+        await stop_all(a, b, c)
+
+
+@pytest.mark.asyncio
+async def test_election_timeout_starts_campaign() -> None:
+    network = MockNetwork()
+    clock = FakeClock()
+    a, _ = make_member(network, "a", ("b", "c"), clock=clock)
+    _b, _ = make_member(network, "b", ("a", "c"), clock=clock)
+    _c, _ = make_member(network, "c", ("a", "b"), clock=clock)
+    await a.start()
+    try:
+        clock.value += 0.31
+        await a.tick()
+        assert a.status().role is RaftRole.LEADER
+    finally:
+        await a.stop()
+
+
+@pytest.mark.asyncio
+async def test_candidate_does_not_lead_without_majority() -> None:
+    network = MockNetwork()
+    a, _ = make_member(network, "a", ("b", "c"))
+    b, _ = make_member(network, "b", ("a", "c"))
+    c, _ = make_member(network, "c", ("a", "b"))
+    network.blocked.update({("a", "b"), ("a", "c")})
+    await start_all(a, b, c)
+    try:
+        assert not await a.campaign()
+        assert a.status().role is RaftRole.CANDIDATE
+        assert a.status().leader_id is None
+    finally:
+        await stop_all(a, b, c)
+
+
+@pytest.mark.asyncio
+async def test_member_persists_vote_and_rejects_second_candidate_same_term() -> None:
+    network = MockNetwork()
+    member, store = make_member(network, "follower", ("candidate",))
+    await member.start()
+    try:
+        granted = await member.receive_request_vote(
+            VoteRequest(
+                term=2,
+                candidate_id="candidate",
+                last_log_index=0,
+                last_log_term=0,
+            )
+        )
+        rejected = await member.receive_request_vote(
+            VoteRequest(
+                term=2,
+                candidate_id="other",
+                last_log_index=0,
+                last_log_term=0,
+            )
+        )
+        assert granted.vote_granted
+        assert not rejected.vote_granted
+        assert store.saved == [(2, None), (2, "candidate")]
+    finally:
+        await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_member_rejects_candidate_outside_static_membership() -> None:
+    network = MockNetwork()
+    member, store = make_member(network, "member", ("known-peer",))
+    await member.start()
+    try:
+        response = await member.receive_request_vote(
+            VoteRequest(
+                term=9,
+                candidate_id="unknown-peer",
+                last_log_index=0,
+                last_log_term=0,
+            )
+        )
+        assert not response.vote_granted
+        assert member.status().current_term == 0
+        assert store.saved == []
+    finally:
+        await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_higher_term_heartbeat_updates_leader_and_steps_down() -> None:
+    network = MockNetwork()
+    member, store = make_member(network, "member", ("leader",))
+    await member.start()
+    try:
+        response = await member.receive_append_entries(
+            AppendEntriesRequest(
+                term=4,
+                leader_id="leader",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(),
+                leader_commit=0,
+            )
+        )
+        status = member.status()
+        assert response.success
+        assert status.role is RaftRole.FOLLOWER
+        assert status.current_term == 4
+        assert status.leader_id == "leader"
+        assert store.state.current_term == 4
+    finally:
+        await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_lower_term_heartbeat_is_rejected() -> None:
+    network = MockNetwork()
+    member, _ = make_member(
+        network,
+        "member",
+        ("leader",),
+        MockStore(PersistentRaftState(current_term=3)),
+    )
+    await member.start()
+    try:
+        response = await member.receive_append_entries(
+            AppendEntriesRequest(
+                term=2,
+                leader_id="old-leader",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(),
+                leader_commit=0,
+            )
+        )
+        assert not response.success
+        assert member.status().current_term == 3
+        assert member.status().leader_id is None
+    finally:
+        await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_log_entries_are_not_acknowledged_yet() -> None:
+    network = MockNetwork()
+    member, _ = make_member(network, "member", ("leader",))
+    await member.start()
+    try:
+        response = await member.receive_append_entries(
+            AppendEntriesRequest(
+                term=1,
+                leader_id="leader",
+                prev_log_index=0,
+                prev_log_term=0,
+                entries=(
+                    {
+                        "index": 1,
+                        "term": 1,
+                        "command_type": "x",
+                        "payload": {},
+                    },
+                ),
+                leader_commit=0,
+            )
+        )
+        assert not response.success
+    finally:
+        await member.stop()
