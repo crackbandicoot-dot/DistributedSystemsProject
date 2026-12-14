@@ -1,23 +1,22 @@
 services:
   head:
     build: .
-    command: >
-      bash -c "ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0
-      && uvicorn main:api --host 0.0.0.0 --port 8000"
+    command: uvicorn main:api --host 0.0.0.0 --port 8000
     privileged: true
     ports:
-      - "8265:8265"   # Ray dashboard
-      - "8000:8000"   # FastAPI
-    shm_size: "2gb"
+      - "8000:8000"
     volumes:
       - .:/app
 
   worker:
     build: .
-    command: ray start --address=head:6379 --num-cpus=2 --block
+    command: uvicorn worker.main:api --host 0.0.0.0 --port 9000
+    environment:
+      HEAD_URL: http://head:8000
+      WORKER_CPUS: "2"
+      WORKER_MEMORY_BYTES: "2147483648"
     depends_on:
       - head
     privileged: true
-    shm_size: "2gb"
     volumes:
       - .:/app

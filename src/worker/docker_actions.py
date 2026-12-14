@@ -3,7 +3,7 @@ from logging import getLogger
 
 from pydantic import ValidationError
 
-from infra.transport.docker_models import (
+from worker.docker_models import (
     FINISHED,
     LABEL,
     ContainerStatus,

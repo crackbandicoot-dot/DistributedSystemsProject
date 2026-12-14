@@ -6,12 +6,12 @@ from typing import Dict, Optional, Tuple,List
 from ray import logger
 from core.models.instances import Instance
 from core.models.submissions import Submission
-from infra.transport.docker_actions import (
+from worker.docker_actions import (
     get_all_containers_status,
     start_container,
     stop_container,
 )
-from infra.transport.docker_models import(
+from worker.docker_models import(
     FINISHED
 )
 
