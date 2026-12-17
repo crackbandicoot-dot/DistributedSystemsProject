@@ -1,124 +1,163 @@
-import argparse
-import sys
+from contextlib import contextmanager
+from typing import Annotated, Iterator, Optional
 
+import typer
 from pydantic import ValidationError
+from rich.markup import escape
 
 from cli import client
+from cli import formatting as fmt
 from cli.client import ApiError
-from cli.parser import parse_args
-from core.dtos.jobs import Job, JobSubmission, UpdatedDesiredInstances
+from cli.parser import memory_amount
+from core.dtos.jobs import JobSubmission, UpdatedDesiredInstances
+
+app = typer.Typer(
+    name="jobctl",
+    help="Control CLI for the job orchestrator.",
+    no_args_is_help=True,
+    add_completion=False,
+    rich_markup_mode="rich",
+)
+nodes_app = typer.Typer(help="Inspect cluster nodes.", no_args_is_help=True)
+app.add_typer(nodes_app, name="nodes")
 
 
-# --- Helpers ---------------------------------------------------------------
-def print_table(headers: list[str], rows: list[list]) -> None:
-    rows = [[str(c) for c in r] for r in rows]
-    widths = [
-        max(len(h), *(len(r[i]) for r in rows)) if rows else len(h)
-        for i, h in enumerate(headers)
-    ]
-    for line in [headers, *rows]:
-        print("  ".join(c.ljust(w) for c, w in zip(line, widths)).rstrip())
-
-
-def resource(resources: dict, name: str) -> int:
-    """Look up 'cpu'/'memory' whether the keys are plain strings or enum members."""
-    return next((v for k, v in resources.items() if getattr(k, "value", k) == name), 0)
-
-
-# The Job DTO has no id or state field, so they are derived here.
-def job_id(job: Job) -> str:
-    return job.instances[0].job_id if job.instances else "-"
-
-
-# --- Command handlers ------------------------------------------------------
-def cmd_submit(args: argparse.Namespace) -> None:
-    submission = JobSubmission(
-        docker_image_name=args.image,
-        command=args.container_command,
-        desired_instances=args.replicas,
-        resources={"CPU_MILICORES": args.cpu, "RAM_BYTES": args.memory},
-        pinned_node=args.node,
-    )
-    print(client.submit_job(submission))
-
-
-def cmd_list(args: argparse.Namespace) -> None:
-    rows = []
-    for job in client.list_jobs():
-        rows.append([
-            job_id(job),
-            job.spec.docker_image_name if job.spec else "-",
-            job.spec.desired_instances if job.spec else "-",
-            job.running
-        ])
-    print_table(["ID", "IMAGE", "DESIRED", "RUNNING"], rows)
-
-
-def cmd_status(args: argparse.Namespace) -> None:
-    job = client.get_job(args.job_id)
-    spec = job.spec
-    print(f"Job:      {job_id(job)}")
-    print(f"Image:    {spec.docker_image_name if spec else '-'}")
-    print(f"Command:  {' '.join(spec.command) if spec and spec.command else '(image default)'}")
-    if spec:
-        print(f"Desired:  {spec.desired_instances} instances, "
-              f"cpu {resource(spec.resources, 'cpu')}, "
-              f"mem {resource(spec.resources, 'memory')}")
-    else:
-        print("Desired:  -")
-    print(f"Observed: {job.running} running, {job.pending} pending")
-    print("\nInstances:")
-    for i in job.instances:
-        print(f"  {i.instance_id}  {i.node_id or '(none)'}  {i.status}")
-
-
-def cmd_scale(args: argparse.Namespace) -> None:
-    result = client.scale_job(args.job_id, UpdatedDesiredInstances(desired_instances=args.replicas))
-    print(f"{args.job_id}: desired instances = {result.desired_instances}")
-
-
-def cmd_delete(args: argparse.Namespace) -> None:
-    # No DELETE endpoint: per cli_spec, scaling to 0 is equivalent to removing the job.
-    client.scale_job(args.job_id, UpdatedDesiredInstances(desired_instances=0))
-    print(f"{args.job_id}: deleted (scaled to 0)")
-
-
-def cmd_nodes_list(args: argparse.Namespace) -> None:
-    rows = []
-    for n in client.list_nodes():
-        rows.append([
-            n.node_id,
-            n.state,
-            f"{resource(n.resources_used, 'cpu')}/{resource(n.resources_total, 'cpu')}",
-            f"{resource(n.resources_used, 'memory')}/{resource(n.resources_total, 'memory')}",
-            n.instances,
-        ])
-    print_table(["ID", "STATE", "CPU", "MEMORY", "INSTANCES"], rows)
-
-
-HANDLERS = {
-    "submit": cmd_submit,
-    "list": cmd_list,
-    "status": cmd_status,
-    "scale": cmd_scale,
-    "delete": cmd_delete,
-    "nodes-list": cmd_nodes_list,
-}
-
-
-def main() -> int:
-    args = parse_args(sys.argv[1:])
+@contextmanager
+def handle_errors() -> Iterator[None]:
+    """Turn API/validation failures into one clean line and exit code 1."""
     try:
-        HANDLERS[args.action](args)
+        yield
     except ApiError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
+        fmt.print_error(str(e))
+        raise typer.Exit(1)
     except ValidationError as e:
         # Raised when a request or an API response doesn't match the DTOs.
-        print(f"error: invalid data: {e}", file=sys.stderr)
-        return 1
-    return 0
+        for line in fmt.validation_messages(e):
+            fmt.print_error(line)
+        raise typer.Exit(1)
+
+
+# --- Jobs ------------------------------------------------------------------
+@app.command()
+def submit(
+    image: Annotated[str, typer.Option("--image", "-i", help="Container image to run.")],
+    command: Annotated[
+        Optional[list[str]],
+        typer.Argument(
+            show_default=False,
+            help="Exact argv to run, after [bold]--[/], e.g. [green]-- echo hello world[/]. "
+            "For shell syntax (&&, pipes, ;) use [bold]--sh[/] instead.",
+        ),
+    ] = None,
+    sh: Annotated[
+        Optional[str],
+        typer.Option(
+            "--sh",
+            metavar="SCRIPT",
+            help="Run a shell script via [bold]sh -c[/]. Quote it: [green]--sh 'sleep 10 && echo hi'[/]. "
+            "The image must have sh.",
+        ),
+    ] = None,
+    replicas: Annotated[int, typer.Option("--replicas", "-r", min=0, help="Desired instances.")] = 1,
+    cpu: Annotated[int, typer.Option("--cpu", min=0, help="CPU per instance, in millicores.")] = 0,
+    memory: Annotated[
+        int,
+        typer.Option("--memory", parser=memory_amount, metavar="SIZE", help="Memory per instance, e.g. 256Mi, 1Gi."),
+    ] = 0,
+    node: Annotated[Optional[str], typer.Option("--node", help="Pin the job to a specific node id.")] = None,
+) -> None:
+    """Submit a new job."""
+    if sh is not None and command:
+        raise typer.BadParameter("use either --sh or a command after '--', not both")
+
+    argv = ["sh", "-c", sh] if sh is not None else list(command or [])
+
+    with handle_errors():
+        submission = JobSubmission(
+            docker_image_name=image,
+            command=argv,
+            desired_instances=replicas,
+            resources={"CPU_MILICORES": cpu, "RAM_BYTES": memory},
+            pinned_node=node,
+        )
+        new_id = client.submit_job(submission)
+
+    if fmt.console.is_terminal:
+        fmt.console.print(f"[bold green]✓[/] Submitted job [bold cyan]{escape(new_id)}[/]")
+    else:
+        print(new_id)  # plain id when piped, easy for scripts
+
+
+@app.command("ls", hidden=True)
+@app.command("list")
+def list_jobs() -> None:
+    """List jobs."""
+    with handle_errors():
+        jobs = client.list_jobs()
+    if not jobs:
+        fmt.console.print("[dim]No jobs yet.[/]")
+        return
+    fmt.print_jobs(jobs)
+
+
+@app.command()
+def status(
+    job_id: Annotated[str, typer.Argument(help="Job id.")],
+    show_output: Annotated[
+        bool,
+        typer.Option("--output/--no-output", help="Show stdout/stderr of finished instances."),
+    ] = True,
+) -> None:
+    """Show the detailed state of one job."""
+    with handle_errors():
+        job = client.get_job(job_id)
+
+    fmt.console.print(fmt.job_panel(job))
+    if job.instances:
+        fmt.print_instances(job.instances)
+    else:
+        fmt.console.print("[dim]No instances yet.[/]")
+    if show_output:
+        for panel in fmt.output_panels(job.instances):
+            fmt.console.print(panel)
+
+
+@app.command()
+def scale(
+    job_id: Annotated[str, typer.Argument(help="Job id.")],
+    replicas: Annotated[int, typer.Option("--replicas", "-r", min=0, help="New desired instances.")],
+) -> None:
+    """Change the desired number of instances."""
+    with handle_errors():
+        client.scale_job(job_id, UpdatedDesiredInstances(desired_instances=replicas))
+    fmt.console.print(f"[bold green]✓[/] {escape(job_id)}: desired instances = [bold]{replicas}[/]")
+
+
+@app.command()
+def delete(job_id: Annotated[str, typer.Argument(help="Job id.")]) -> None:
+    """Delete a job (scales it to 0)."""
+    # No DELETE endpoint: per cli_spec, scaling to 0 is equivalent to removing the job.
+    with handle_errors():
+        client.scale_job(job_id, UpdatedDesiredInstances(desired_instances=0))
+    fmt.console.print(f"[bold green]✓[/] {escape(job_id)}: deleted (scaled to 0)")
+
+
+# --- Nodes -----------------------------------------------------------------
+@nodes_app.command("ls", hidden=True)
+@nodes_app.command("list")
+def nodes_list() -> None:
+    """List worker nodes."""
+    with handle_errors():
+        nodes = client.list_nodes()
+    if not nodes:
+        fmt.console.print("[dim]No nodes registered.[/]")
+        return
+    fmt.print_nodes(nodes)
+
+
+def main() -> None:
+    app()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

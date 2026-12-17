@@ -9,7 +9,7 @@ import ray
 from ray.cluster_utils import Cluster
 
 from core.dtos.jobs import JobSubmission
-from infra.dispatching import Dispatcher
+from infra.transport import Dispatcher
 
 NUM_WORKERS = 2
 

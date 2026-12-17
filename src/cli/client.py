@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 from pydantic import TypeAdapter
 
+#from core.dtos.instances import Instance
+
 from core.dtos.jobs import Job, JobSubmission, UpdatedDesiredInstances
 from core.dtos.nodes import Node
 
@@ -63,14 +65,26 @@ def _parse_retry_after(value: str | None) -> float | None:
     return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
 
 
+def _format_validation_item(item: Any) -> str:
+    """One entry of a FastAPI 422 'detail' list -> 'command: some message'."""
+    if not isinstance(item, dict):
+        return str(item)
+    loc = ".".join(str(p) for p in item.get("loc", ()) if p != "body")
+    msg = str(item.get("msg", "invalid value")).removeprefix("Value error, ")
+    return f"{loc}: {msg}" if loc else msg
+
+
 def _extract_detail(response: httpx.Response) -> str:
-    """FastAPI errors look like {"detail": "..."}, fall back to raw text."""
+    """FastAPI errors look like {"detail": "..."} or {"detail": [{...}]} for 422."""
     try:
         payload = response.json()
     except ValueError:
         return response.text or response.reason_phrase
     if isinstance(payload, dict) and "detail" in payload:
-        return str(payload["detail"])
+        detail = payload["detail"]
+        if isinstance(detail, list):
+            return "; ".join(_format_validation_item(i) for i in detail)
+        return str(detail)
     return response.text or response.reason_phrase
 
 
@@ -131,9 +145,8 @@ def get_job(job_id: str) -> Job:
     return _job.validate_python(_call("GET", f"/jobs/{job_id}"))
 
 
-def scale_job(job_id: str, desired: UpdatedDesiredInstances) -> UpdatedDesiredInstances:
-    data = _call("PATCH", f"/jobs/{job_id}", desired.model_dump())
-    return UpdatedDesiredInstances.model_validate(data)
+def scale_job(job_id: str, desired: UpdatedDesiredInstances) -> None:
+    _call("PATCH", f"/jobs/{job_id}", desired.model_dump())
 
 
 def list_nodes() -> list[Node]:

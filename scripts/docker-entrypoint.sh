@@ -22,6 +22,15 @@ until docker info >/dev/null 2>&1; do
 done
 
 echo "dockerd is ready"
+echo "loading test image"
+
+#This will make development easier
+if docker load -i /app/tests/fixtures/images/test_image.tar
+then
+    echo "test image loaded"
+else
+    echo "test image not loaded"
+fi
 
 # Hand off to whatever command Compose passes (e.g. `ray start ...`)
 exec "$@"

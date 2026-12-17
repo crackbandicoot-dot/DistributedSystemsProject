@@ -1,71 +1,37 @@
-from datetime import datetime
-from logging import getLogger
-from uuid import uuid4
-
 from fastapi import APIRouter, HTTPException, status
 
-from core.dtos.instances import (
-    Instance,
-    InstanceMetadata,
-    InstanceOutcome,
-)
+from api.dependencies import JobsServiceDep
+from core.dtos.instances import Instance
 from core.dtos.jobs import (
     Job,
-    JobMetadata,
     JobSubmission,
     UpdatedDesiredInstances,
 )
 
-logger = getLogger(__name__)
 router = APIRouter(prefix="/jobs", tags=["jobs"])
 
-# --- Stub data -------------------------------------------------------------
-STUB_JOB_ID = "job-id-1234"
-STUB_INSTANCE_ID = "instance-id-1234"
-SERVER_BUSY=True
-RETRY_AFTER = 10
-DENY_REASON= "Write changes are not allowed at this time. Please try again later."
 
-def _stub_instance() -> Instance:
-    return Instance(
-        job_id=STUB_JOB_ID,
-        instance_id=STUB_INSTANCE_ID,
-        node_id="node-1",
-        status="pending",
-        outcome=InstanceOutcome(),
-        metadata=InstanceMetadata(received_at=datetime.now()),
+def _busy() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="Server is busy, please try again later",
+        headers={"Retry-After": "60"},  # seconds, as a string
     )
 
 
-def _stub_job() -> Job:
-    return Job(
-        pending=1,
-        running=0,
-        instances=[_stub_instance()],
-        spec=None,
-        job_metadata=JobMetadata(received_at=datetime.now()),
-    )
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Resource not found")
 
 
 # --- Endpoints -------------------------------------------------------------
 @router.post(
     "",
     response_model=str,
-    status_code=status.HTTP_201_CREATED,  # default success code for this route
+    status_code=status.HTTP_201_CREATED,
     description="Puts a job on queue and returns its id",
 )
-async def submit_job(submission: JobSubmission) -> str:
-    # FastAPI validates the body against JobSubmission automatically.
-    # If it is invalid, FastAPI answers 422 for you, no code needed.
-    
-    if SERVER_BUSY:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=DENY_REASON,
-                headers={"Retry-After": str(RETRY_AFTER)},  # Wait time in seconds (must be a string)
-            )
-    logger.info(f"Processing submission {submission}")
-    return str(uuid4())
+def submit_job(submission: JobSubmission, service: JobsServiceDep) -> str:
+    return service.submit_job(submission)
 
 
 @router.get(
@@ -73,26 +39,21 @@ async def submit_job(submission: JobSubmission) -> str:
     response_model=list[Job],
     description="Returns a list of all the submissions made so far",
 )
-async def get_jobs() -> list[Job]:
-    return [_stub_job()]
+def get_jobs(service: JobsServiceDep) -> list[Job]:
+    return service.list_jobs()
 
 
 @router.get(
     "/{job_id}",
     response_model=Job,
     description="Returns information of the job, its instances and desired state versus observed state",
-    responses={404: {"description": "Job not found"}},  # only for the /docs page
+    responses={404: {"description": "Job not found"}},
 )
-async def get_job(job_id: str) -> Job:
-    if job_id != STUB_JOB_ID:
-        # Raise HTTPException to return an error status code.
-        # The body will be {"detail": "..."}
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {job_id} not found",
-        )
-    # Returning normally gives the route's default status code (200 for GET).
-    return _stub_job()
+def get_job(job_id: str, service: JobsServiceDep) -> Job:
+    result = service.get_job(job_id)
+    if result:
+        return result
+    raise _not_found()
 
 
 @router.get(
@@ -101,36 +62,27 @@ async def get_job(job_id: str) -> Job:
     description="Returns information about the instance",
     responses={404: {"description": "Instance not found"}},
 )
-async def get_instance(instance_id: str) -> Instance:
-    if instance_id != STUB_INSTANCE_ID:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Instance {instance_id} not found",
-        )
-    return _stub_instance()
+def get_instance(instance_id: str, service: JobsServiceDep) -> Instance:
+    instance = service.get_instance(instance_id)
+    if instance:
+        return instance
+    raise _not_found()
 
 
 @router.patch(
     "/{job_id}",
-    response_model=UpdatedDesiredInstances,
+    status_code=status.HTTP_200_OK,
     description="Allows to change the desired number of instances for a job",
-    responses={404: {"description": "Job not found"}},
+    responses={
+        404: {"description": "Job not found"},
+        503: {"description": "Server busy, retry later"},
+    },
 )
-async def change_instances(
-    job_id: str, update: UpdatedDesiredInstances
-) -> UpdatedDesiredInstances:
-    
-    # `update` comes from the JSON body, `job_id` from the URL path.
-    if job_id != STUB_JOB_ID:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {job_id} not found",
-        )
-    if SERVER_BUSY:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=DENY_REASON,
-            headers={"Retry-After": str(RETRY_AFTER)},  # Wait time in seconds (must be a string)
-        )
-    # Job exists: return 200 with the new desired value.
-    return update
+def change_instances(
+    job_id: str,
+    update: UpdatedDesiredInstances,
+    service: JobsServiceDep,
+) -> None:
+    if service.change_instances(job_id, update):
+        return
+    raise _not_found()
