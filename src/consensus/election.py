@@ -95,26 +95,45 @@ class RaftElection(LeadershipProtocol):
     async def campaign(self) -> bool:
         """Request votes for a new term and lead only after reaching quorum."""
         async with self._lock:
-            self._state = PersistentRaftState(
+            new_state = PersistentRaftState(
                 current_term=self._state.current_term + 1,
                 voted_for=self._config.member_id,
                 last_log_index=self._state.last_log_index,
                 last_log_term=self._state.last_log_term,
             )
-            # Persist the self-vote before requesting votes from other members.
+
+            # Persist the new term and self-vote before changing in-memory state.
             await self._store.save_hard_state(
-                self._state.current_term, self._state.voted_for
+                new_state.current_term,
+                new_state.voted_for,
             )
+
+            self._state = new_state
             election_term = self._state.current_term
+            # Persist term and self-vote before publishing them in memory.
+            await self._store.save_hard_state(
+                election_term,
+                self._config.member_id,
+            )
+
+            self._state = PersistentRaftState(
+                current_term=election_term,
+                voted_for=self._config.member_id,
+                last_log_index=self._state.last_log_index,
+                last_log_term=self._state.last_log_term,
+            )
+
             self._role = RaftRole.CANDIDATE
             self._leader_id = None
             self._reset_election_deadline()
+
             request = VoteRequest(
                 term=election_term,
                 candidate_id=self._config.member_id,
                 last_log_index=self._state.last_log_index,
                 last_log_term=self._state.last_log_term,
             )
+
 
         responses = await asyncio.gather(
             *(self._request_vote(peer_id, request) for peer_id in self._config.peer_ids)
@@ -162,20 +181,28 @@ class RaftElection(LeadershipProtocol):
             log_is_current = candidate_log >= local_log
             may_vote = self._state.voted_for in (None, request.candidate_id)
             granted = may_vote and log_is_current
-            if granted:
-                # Persist a granted vote before the endpoint sends its response.
-                self._state = PersistentRaftState(
-                    current_term=self._state.current_term,
-                    voted_for=request.candidate_id,
-                    last_log_index=self._state.last_log_index,
-                    last_log_term=self._state.last_log_term,
-                )
-                await self._store.save_hard_state(
-                    self._state.current_term, self._state.voted_for
-                )
-                self._role = RaftRole.FOLLOWER
-                self._leader_id = None
-                self._reset_election_deadline()
+            
+        if granted:
+            # Persist the granted vote before changing in-memory state.
+            new_state = PersistentRaftState(
+                current_term=self._state.current_term,
+                voted_for=request.candidate_id,
+                last_log_index=self._state.last_log_index,
+                last_log_term=self._state.last_log_term,
+            )
+
+            # Persist the vote before updating in-memory state or granting it.
+            await self._store.save_hard_state(
+                new_state.current_term,
+                new_state.voted_for,
+            )
+
+            self._state = new_state
+
+            self._role = RaftRole.FOLLOWER
+            self._leader_id = None
+            self._reset_election_deadline()
+
             return VoteResponse(term=self._state.current_term, vote_granted=granted)
 
     async def receive_append_entries(
@@ -272,18 +299,26 @@ class RaftElection(LeadershipProtocol):
                 if response.term > self._state.current_term:
                     await self._adopt_term(response.term)
 
+    
     async def _adopt_term(self, term: int) -> None:
-        """Persist a newer term and clear the previous vote and leadership view."""
-        self._state = PersistentRaftState(
+        """Persist a newer term and clear the previous vote."""
+
+        new_state = PersistentRaftState(
             current_term=term,
             voted_for=None,
             last_log_index=self._state.last_log_index,
             last_log_term=self._state.last_log_term,
         )
+
+        # Persist the higher term before updating in-memory state.
         await self._store.save_hard_state(term, None)
+
+        self._state = new_state
+
         self._role = RaftRole.FOLLOWER
         self._leader_id = None
         self._reset_election_deadline()
+
 
     def _reset_election_deadline(self) -> None:
         """Randomize the next timeout to reduce split votes."""

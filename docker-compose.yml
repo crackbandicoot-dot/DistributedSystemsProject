@@ -7,6 +7,7 @@ services:
       - "8000:8000"
     volumes:
       - .:/app
+      - raft_data:/data
 
   worker:
     build: .
@@ -20,3 +21,4 @@ services:
     privileged: true
     volumes:
       - .:/app
+      
