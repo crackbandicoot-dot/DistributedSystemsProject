@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 
 class RaftMessage(BaseModel):
@@ -49,6 +49,13 @@ class AppendEntriesRequest(RaftMessage):
     prev_log_term: int = Field(ge=0)
     entries: tuple[LogEntry, ...] = ()
     leader_commit: int = Field(ge=0)
+
+    @field_validator("entries", mode="before")
+    @classmethod
+    def normalize_entries(cls, value):
+        if isinstance(value, list):
+            return tuple(value)
+        return value
 
 
 class AppendEntriesResponse(RaftMessage):

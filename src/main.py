@@ -6,6 +6,7 @@ from fastapi import FastAPI
 
 from api.lifespan import lifespan
 from api.v0.router import api_router
+from api.v0.raft import raft_router
 
 handler = logging.StreamHandler()
 handler.setFormatter(ColoredFormatter())
@@ -23,3 +24,4 @@ logger = logging.getLogger(__name__)
 
 api = FastAPI(docs_url="/docs", lifespan=lifespan)
 api.include_router(api_router, prefix="/api/v0")
+api.include_router(raft_router)

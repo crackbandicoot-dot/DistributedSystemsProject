@@ -109,19 +109,7 @@ class RaftElection(LeadershipProtocol):
             )
 
             self._state = new_state
-            election_term = self._state.current_term
-            # Persist term and self-vote before publishing them in memory.
-            await self._store.save_hard_state(
-                election_term,
-                self._config.member_id,
-            )
-
-            self._state = PersistentRaftState(
-                current_term=election_term,
-                voted_for=self._config.member_id,
-                last_log_index=self._state.last_log_index,
-                last_log_term=self._state.last_log_term,
-            )
+            election_term = new_state.current_term
 
             self._role = RaftRole.CANDIDATE
             self._leader_id = None
@@ -130,8 +118,8 @@ class RaftElection(LeadershipProtocol):
             request = VoteRequest(
                 term=election_term,
                 candidate_id=self._config.member_id,
-                last_log_index=self._state.last_log_index,
-                last_log_term=self._state.last_log_term,
+                last_log_index=new_state.last_log_index,
+                last_log_term=new_state.last_log_term,
             )
 
 
