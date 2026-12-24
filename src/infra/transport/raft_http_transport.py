@@ -12,13 +12,10 @@ from consensus.contracts import (
     AppendEntriesRequest,
     AppendEntriesResponse,
     PeerTransport,
+    PeerTransportError,
     VoteRequest,
     VoteResponse,
 )
-
-
-class PeerTransportError(RuntimeError):
-    """Raised when a Raft peer RPC fails."""
 
 
 class HttpPeerTransport(PeerTransport):

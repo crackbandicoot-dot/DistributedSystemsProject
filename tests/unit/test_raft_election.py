@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import pytest
 
-from consensus import (
+from consensus.contracts import (
+    AppendResult,
     AppendEntriesRequest,
+    LogEntry,
     PersistentRaftState,
     RaftConfig,
-    RaftElection,
     RaftRole,
     VoteRequest,
+)
+
+from consensus.election import (
+    RaftElection,
+
 )
 
 
@@ -28,6 +34,7 @@ class MockStore:
     def __init__(self, state: PersistentRaftState | None = None) -> None:
         self.state = state or PersistentRaftState()
         self.saved: list[tuple[int, str | None]] = []
+        self.log: dict[int, LogEntry] = {}
 
     async def load(self) -> PersistentRaftState:
         return self.state
@@ -35,11 +42,36 @@ class MockStore:
     async def save_hard_state(self, term: int, voted_for: str | None) -> None:
         self.saved.append((term, voted_for))
         self.state = PersistentRaftState(
-            term,
-            voted_for,
-            self.state.last_log_index,
-            self.state.last_log_term,
+            term, voted_for, self.state.last_log_index, self.state.last_log_term,
+            self.state.commit_index, self.state.last_applied,
         )
+
+    async def get_entries(self, start_index: int, limit: int):
+        return tuple(self.log[i] for i in sorted(self.log) if i >= start_index)[:limit]
+
+    async def get_entry(self, index: int):
+        return self.log.get(index)
+
+    async def append_entries(self, prev_log_index: int, prev_log_term: int, entries):
+        from consensus import AppendResult
+        if prev_log_index and (prev_log_index not in self.log or self.log[prev_log_index].term != prev_log_term):
+            return AppendResult(False, max(self.log, default=0), max(self.log, default=0) + 1)
+        for entry in entries:
+            if entry.index in self.log and self.log[entry.index].term != entry.term:
+                for idx in list(self.log):
+                    if idx >= entry.index: del self.log[idx]
+            self.log[entry.index] = entry
+        last = max(self.log, default=0)
+        last_entry = self.log.get(last)
+        self.state = PersistentRaftState(self.state.current_term, self.state.voted_for, last, last_entry.term if last_entry else 0, self.state.commit_index, self.state.last_applied)
+        return AppendResult(True, last)
+
+    async def save_commit_index(self, index: int):
+        self.state = PersistentRaftState(self.state.current_term, self.state.voted_for, self.state.last_log_index, self.state.last_log_term, index, self.state.last_applied)
+
+    async def apply_committed(self, through_index: int):
+        self.state = PersistentRaftState(self.state.current_term, self.state.voted_for, self.state.last_log_index, self.state.last_log_term, self.state.commit_index, through_index)
+        return ()
 
 
 class MockNetwork:
@@ -255,7 +287,7 @@ async def test_lower_term_heartbeat_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_log_entries_are_not_acknowledged_yet() -> None:
+async def test_append_entries_persists_log_entries() -> None:
     network = MockNetwork()
     member, _ = make_member(network, "member", ("leader",))
     await member.start()
@@ -277,6 +309,8 @@ async def test_log_entries_are_not_acknowledged_yet() -> None:
                 leader_commit=0,
             )
         )
-        assert not response.success
+        assert response.success
+        assert member._state.last_log_index == 1
+        assert (await member._store.get_entry(1)).command_type == "x"
     finally:
         await member.stop()

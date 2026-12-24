@@ -8,8 +8,6 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 
 class RaftMessage(BaseModel):
-    """Strict immutable base for peer RPC payloads."""
-
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
 
@@ -20,7 +18,7 @@ class RaftRole(StrEnum):
 
 
 class PeerTransportError(RuntimeError):
-    """A peer RPC failed before a valid Raft response was received."""
+    pass
 
 
 class VoteRequest(RaftMessage):
@@ -53,57 +51,49 @@ class AppendEntriesRequest(RaftMessage):
     @field_validator("entries", mode="before")
     @classmethod
     def normalize_entries(cls, value):
-        if isinstance(value, list):
-            return tuple(value)
-        return value
+        return tuple(value) if isinstance(value, list) else value
 
 
 class AppendEntriesResponse(RaftMessage):
     term: int = Field(ge=0)
     success: bool
+    conflict_index: int | None = Field(default=None, ge=1)
+    conflict_term: int | None = Field(default=None, ge=1)
 
 
 @dataclass(frozen=True)
 class RaftConfig:
-    """Static member configuration and timing for one Raft participant."""
-
     member_id: str
     peer_ids: tuple[str, ...]
     heartbeat_interval: float = 0.1
     election_timeout_min: float = 0.3
     election_timeout_max: float = 0.6
     rpc_timeout: float = 0.2
+    max_append_entries: int = 128
 
     def __post_init__(self) -> None:
-        if not self.member_id.strip():
-            raise ValueError("member_id cannot be blank")
-        if self.member_id in self.peer_ids:
-            raise ValueError("member_id must not appear in peer_ids")
-        if len(set(self.peer_ids)) != len(self.peer_ids):
-            raise ValueError("peer_ids must be unique")
-        if any(not peer_id.strip() for peer_id in self.peer_ids):
-            raise ValueError("peer_ids cannot contain blank values")
-        if self.heartbeat_interval <= 0 or self.rpc_timeout <= 0:
-            raise ValueError("heartbeat_interval and rpc_timeout must be positive")
-        if self.election_timeout_min <= self.heartbeat_interval:
-            raise ValueError("minimum election timeout must exceed heartbeat interval")
-        if self.election_timeout_max < self.election_timeout_min:
-            raise ValueError("maximum election timeout must be >= minimum")
+        if not self.member_id.strip() or self.member_id in self.peer_ids:
+            raise ValueError("member_id must be non-blank and not in peer_ids")
+        if len(set(self.peer_ids)) != len(self.peer_ids) or any(not p.strip() for p in self.peer_ids):
+            raise ValueError("peer_ids must be unique and non-blank")
+        if self.heartbeat_interval <= 0 or self.rpc_timeout <= 0 or self.max_append_entries <= 0:
+            raise ValueError("intervals and max_append_entries must be positive")
+        if self.election_timeout_min <= self.heartbeat_interval or self.election_timeout_max < self.election_timeout_min:
+            raise ValueError("invalid election timeout range")
 
     @property
     def quorum_size(self) -> int:
-        """Return the majority required to elect a leader or commit later."""
         return (len(self.peer_ids) + 1) // 2 + 1
 
 
 @dataclass(frozen=True)
 class PersistentRaftState:
-    """Hard state plus log tip needed to make safe election decisions."""
-
     current_term: int = 0
     voted_for: str | None = None
     last_log_index: int = 0
     last_log_term: int = 0
+    commit_index: int = 0
+    last_applied: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,40 +104,35 @@ class LeadershipStatus:
     leader_id: str | None
 
 
+@dataclass(frozen=True)
+class AppendResult:
+    success: bool
+    last_log_index: int
+    conflict_index: int | None = None
+    conflict_term: int | None = None
+
+
 @runtime_checkable
 class RaftStore(Protocol):
-    """Persistence boundary; implementations must make hard-state writes durable."""
-
     async def load(self) -> PersistentRaftState: ...
-
     async def save_hard_state(self, term: int, voted_for: str | None) -> None: ...
+    async def get_entries(self, start_index: int, limit: int) -> tuple[LogEntry, ...]: ...
+    async def get_entry(self, index: int) -> LogEntry | None: ...
+    async def append_entries(self, prev_log_index: int, prev_log_term: int, entries: tuple[LogEntry, ...]) -> AppendResult: ...
+    async def save_commit_index(self, index: int) -> None: ...
+    async def apply_committed(self, through_index: int) -> tuple[LogEntry, ...]: ...
 
 
 @runtime_checkable
 class PeerTransport(Protocol):
-    """RPC boundary used by the election code to communicate with peers."""
-
-    async def request_vote(
-        self, peer_id: str, request: VoteRequest
-    ) -> VoteResponse: ...
-
-    async def append_entries(
-        self, peer_id: str, request: AppendEntriesRequest
-    ) -> AppendEntriesResponse: ...
+    async def request_vote(self, peer_id: str, request: VoteRequest) -> VoteResponse: ...
+    async def append_entries(self, peer_id: str, request: AppendEntriesRequest) -> AppendEntriesResponse: ...
 
 
 @runtime_checkable
 class LeadershipProtocol(Protocol):
-    """Application-facing lifecycle, status, and inbound Raft RPC contract."""
-
     async def start(self) -> None: ...
-
     async def stop(self) -> None: ...
-
     def status(self) -> LeadershipStatus: ...
-
     async def receive_request_vote(self, request: VoteRequest) -> VoteResponse: ...
-
-    async def receive_append_entries(
-        self, request: AppendEntriesRequest
-    ) -> AppendEntriesResponse: ...
+    async def receive_append_entries(self, request: AppendEntriesRequest) -> AppendEntriesResponse: ...

@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import pytest
 
-from consensus import (
+from consensus.contracts import (
+    AppendResult,
     AppendEntriesRequest,
     PersistentRaftState,
     RaftConfig,
-    RaftElection,
     RaftRole,
     VoteRequest,
+)
+
+from consensus.election import (
+    RaftElection,
+
+
 )
 
 
@@ -25,6 +31,12 @@ class FailingStore:
     async def save_hard_state(self, term: int, voted_for: str | None) -> None:
         self.save_attempts.append((term, voted_for))
         raise OSError("simulated SQLite write failure")
+
+    async def get_entries(self, start_index: int, limit: int): return ()
+    async def get_entry(self, index: int): return None
+    async def append_entries(self, prev_log_index: int, prev_log_term: int, entries): return AppendResult(True, 0)
+    async def save_commit_index(self, index: int): pass
+    async def apply_committed(self, through_index: int): return ()
 
 
 class NoopTransport:

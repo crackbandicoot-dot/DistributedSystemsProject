@@ -45,6 +45,7 @@ async def request_vote(
 @raft_router.post(
     "/append-entries",
     response_model=AppendEntriesResponse,
+    response_model_exclude_none=True,
 )
 async def append_entries(
     payload: AppendEntriesRequest,
