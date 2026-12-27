@@ -1,4 +1,5 @@
 from .contracts import (
+    AppendResult,
     AppendEntriesRequest,
     AppendEntriesResponse,
     LeadershipProtocol,
@@ -10,8 +11,9 @@ from .contracts import (
     RaftStore,
     VoteRequest,
     VoteResponse,
+    LogEntry,
 )
-from .election import NotLeaderError, RaftElection
+from .election import (NotLeaderError, RaftElection, NoQuorumError)
 
 __all__ = [
     "AppendEntriesRequest",
@@ -27,4 +29,7 @@ __all__ = [
     "RaftStore",
     "VoteRequest",
     "VoteResponse",
+    "AppendResult",
+    "NoQuorumError",
+    "LogEntry",
 ]
