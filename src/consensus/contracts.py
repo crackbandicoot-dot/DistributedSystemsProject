@@ -60,6 +60,15 @@ class AppendEntriesResponse(RaftMessage):
     conflict_index: int | None = Field(default=None, ge=1)
     conflict_term: int | None = Field(default=None, ge=1)
 
+class RaftDiagnosticStatus(RaftMessage):
+    member_id: str
+    role: RaftRole
+    current_term: int = Field(ge=0)
+    leader_id: str | None
+    commit_index: int = Field(ge=0)
+    last_applied: int = Field(ge=0)
+    last_log_index: int = Field(ge=0)
+    last_log_term: int = Field(ge=0)
 
 @dataclass(frozen=True)
 class RaftConfig:

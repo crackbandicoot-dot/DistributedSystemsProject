@@ -9,6 +9,7 @@ from .contracts import (
     AppendEntriesRequest, AppendEntriesResponse, LeadershipProtocol,
     LeadershipStatus, LogEntry, PeerTransport, PeerTransportError,
     PersistentRaftState, RaftConfig, RaftRole, RaftStore, VoteRequest, VoteResponse,
+    RaftDiagnosticStatus,
 )
 
 
@@ -102,6 +103,20 @@ class RaftElection(LeadershipProtocol):
             self._next_heartbeat = self._clock()
             return True
 
+    def diagnostic_status(self) -> RaftDiagnosticStatus:    # This is intentionlly synchronous 
+        """Return an immutable snapshot of the local Raft state."""
+        state = self._state
+
+        return RaftDiagnosticStatus(
+            member_id=self._config.member_id,
+            role=self._role,
+            current_term=state.current_term,
+            leader_id=self._leader_id,
+            commit_index=state.commit_index,
+            last_applied=state.last_applied,
+            last_log_index=state.last_log_index,
+            last_log_term=state.last_log_term,
+        )
     async def receive_request_vote(self, request: VoteRequest) -> VoteResponse:
         async with self._lock:
             if request.candidate_id not in {self._config.member_id, *self._config.peer_ids}:

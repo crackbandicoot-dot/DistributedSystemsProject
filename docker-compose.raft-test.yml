@@ -93,7 +93,7 @@ services:
       - -m
       - pytest
       - -q
-      - tests/docker_raft
+      - tests/docker
 
     environment:
       PYTHONPATH: /app/src

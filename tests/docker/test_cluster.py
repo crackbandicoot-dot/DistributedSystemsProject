@@ -13,7 +13,7 @@ NODES = {
 
 
 async def get_status(client, node_url):
-    response = await client.get(f"{node_url}/raft/test/status")
+    response = await client.get(f"{node_url}/raft/status")
     response.raise_for_status()
     return response.json()
 
