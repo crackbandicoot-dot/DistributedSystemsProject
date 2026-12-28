@@ -1,0 +1,22 @@
+FROM python:3.12-slim
+
+WORKDIR /app
+
+ENV PYTHONPATH=/app/src \
+    PYTHONUNBUFFERED=1 \
+    PIP_DEFAULT_TIMEOUT=3600 \
+    PIP_RETRIES=20
+
+COPY requirements-raft.txt .
+
+RUN pip install \
+    --no-cache-dir \
+    --default-timeout=3600 \
+    --retries=20 \
+    -r requirements-raft.txt
+
+COPY . .
+
+EXPOSE 8000
+
+CMD ["python", "-m", "uvicorn", "main:api", "--host", "0.0.0.0", "--port", "8000"]

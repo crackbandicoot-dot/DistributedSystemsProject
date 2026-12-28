@@ -158,3 +158,67 @@ async def test_restart_replays_committed_entries_not_yet_applied(tmp_path):
         assert applied == (entry,)
     finally:
         await member.stop()
+
+@pytest.mark.asyncio
+async def test_follower_does_not_commit_entries_beyond_matched_prefix(tmp_path):
+    from consensus import (
+        AppendEntriesRequest,
+        LogEntry,
+        RaftConfig,
+        RaftElection,
+    )
+    from consensus.storage import SQLiteRaftStore
+
+    network = Network()
+    store = SQLiteRaftStore(tmp_path / "divergent.db")
+
+    first = LogEntry(
+        index=1,
+        term=1,
+        command_type="test",
+        payload={"value": "matched"},
+    )
+
+    divergent = LogEntry(
+        index=2,
+        term=1,
+        command_type="test",
+        payload={"value": "divergent"},
+    )
+
+    assert (
+        await store.append_entries(0, 0, (first, divergent))
+    ).success
+
+    follower = RaftElection(
+        config=RaftConfig("follower", ("leader",)),
+        store=store,
+        transport=network.transport("follower"),
+    )
+
+    network.members["follower"] = follower
+
+    response = await follower.receive_append_entries(
+        AppendEntriesRequest(
+            term=1,
+            leader_id="leader",
+            prev_log_index=1,
+            prev_log_term=1,
+            entries=(),
+            leader_commit=2,
+        )
+    )
+
+    assert response.success
+
+    state = await store.load()
+
+    # El AppendEntries solo confirmó la coincidencia hasta el índice 1.
+    assert state.last_log_index == 2
+    assert state.commit_index == 1
+    assert state.last_applied == 1
+
+    applied = await store.get_applied_commands()
+
+    assert len(applied) == 1
+    assert applied[0].index == 1

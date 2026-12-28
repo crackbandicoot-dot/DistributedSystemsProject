@@ -138,9 +138,12 @@ class RaftElection(LeadershipProtocol):
                 return AppendEntriesResponse(term=self._state.current_term, success=False,
                     conflict_index=result.conflict_index, conflict_term=result.conflict_term)
             if request.leader_commit > self._state.commit_index:
-                new_commit = min(request.leader_commit, result.last_log_index)
-                await self._store.save_commit_index(new_commit)
-                await self._store.apply_committed(new_commit)
+                matched_index = request.prev_log_index + len(request.entries)
+                new_commit = min(request.leader_commit, matched_index)
+
+                if new_commit > self._state.commit_index:
+                    await self._store.save_commit_index(new_commit)
+                    await self._store.apply_committed(new_commit)
             persisted = await self._store.load()
             self._state = persisted
             return AppendEntriesResponse(term=self._state.current_term, success=True)

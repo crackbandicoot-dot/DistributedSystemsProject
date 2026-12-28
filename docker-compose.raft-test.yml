@@ -1,0 +1,120 @@
+
+x-raft-node: &raft-node
+  build:
+    context: .
+    dockerfile: Dockerfile.raft
+  image: distributed-project:raft-test
+
+  # Evita arrancar dockerd dentro de cada participante.
+  entrypoint: ["python", "-m", "uvicorn"]
+  command:
+    - main:api
+    - --host
+    - 0.0.0.0
+    - --port
+    - "8000"
+
+  init: true
+  restart: unless-stopped
+  expose:
+    - "8000"
+
+  environment: &raft-env
+    PYTHONPATH: /app/src
+    PYTHONUNBUFFERED: "1"
+
+    RAFT_ENABLED: "true"
+    RAFT_TEST_API_ENABLED: "true"
+    ORCHESTRATOR_ENABLED: "false"
+
+    DATABASE_URL: sqlite:////data/app.db
+    RAFT_DATABASE_PATH: /data/raft.db
+
+    RAFT_HEARTBEAT_INTERVAL: "0.15"
+    RAFT_ELECTION_TIMEOUT_MIN: "0.8"
+    RAFT_ELECTION_TIMEOUT_MAX: "1.4"
+    RAFT_RPC_TIMEOUT: "0.6"
+
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"
+    interval: 3s
+    timeout: 3s
+    retries: 20
+    start_period: 10s
+
+  networks:
+    - raft-test-net
+
+services:
+  raft-1:
+    <<: *raft-node
+    environment:
+      <<: *raft-env
+      RAFT_MEMBER_ID: node-1
+      RAFT_PEERS: '{"node-2":"http://raft-2:8000","node-3":"http://raft-3:8000"}'
+    ports:
+      - "127.0.0.1:8101:8000"
+    volumes:
+      - raft-node-1-data:/data
+
+  raft-2:
+    <<: *raft-node
+    environment:
+      <<: *raft-env
+      RAFT_MEMBER_ID: node-2
+      RAFT_PEERS: '{"node-1":"http://raft-1:8000","node-3":"http://raft-3:8000"}'
+    ports:
+      - "127.0.0.1:8102:8000"
+    volumes:
+      - raft-node-2-data:/data
+
+  raft-3:
+    <<: *raft-node
+    environment:
+      <<: *raft-env
+      RAFT_MEMBER_ID: node-3
+      RAFT_PEERS: '{"node-1":"http://raft-1:8000","node-2":"http://raft-2:8000"}'
+    ports:
+      - "127.0.0.1:8103:8000"
+    volumes:
+      - raft-node-3-data:/data
+
+  test-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.raft
+    image: distributed-project:raft-test
+    entrypoint: ["python"]
+    command:
+      - -m
+      - pytest
+      - -q
+      - tests/docker_raft
+
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+
+    depends_on:
+      raft-1:
+        condition: service_healthy
+      raft-2:
+        condition: service_healthy
+      raft-3:
+        condition: service_healthy
+
+    networks:
+      - raft-test-net
+
+networks:
+  raft-test-net:
+    driver: bridge
+
+volumes:
+  raft-node-1-data:
+  raft-node-2-data:
+  raft-node-3-data:
