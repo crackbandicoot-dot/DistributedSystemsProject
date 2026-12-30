@@ -18,6 +18,7 @@ class SQLiteRaftStore(RaftStore):
             raise ValueError("busy_timeout_ms must be positive")
         self._path = Path(database_path).expanduser().resolve()
         self._busy_timeout_ms = busy_timeout_ms
+        self._initialized = False
 
     @property
     def database_path(self) -> Path:
@@ -52,37 +53,39 @@ class SQLiteRaftStore(RaftStore):
         db = sqlite3.connect(self._path, timeout=self._busy_timeout_ms / 1000, isolation_level=None)
         db.row_factory = sqlite3.Row
         db.execute(f"PRAGMA busy_timeout={self._busy_timeout_ms}")
-        db.execute("PRAGMA journal_mode=WAL")
         db.execute("PRAGMA synchronous=FULL")
         db.execute("PRAGMA foreign_keys=ON")
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS raft_hard_state (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                current_term INTEGER NOT NULL CHECK(current_term>=0),
-                voted_for TEXT,
-                commit_index INTEGER NOT NULL DEFAULT 0 CHECK(commit_index>=0),
-                last_applied INTEGER NOT NULL DEFAULT 0 CHECK(last_applied>=0)
-            );
-            INSERT OR IGNORE INTO raft_hard_state(singleton,current_term,voted_for) VALUES(1,0,NULL);
-            CREATE TABLE IF NOT EXISTS raft_log (
-                log_index INTEGER PRIMARY KEY CHECK(log_index>=1),
-                term INTEGER NOT NULL CHECK(term>=1),
-                command_type TEXT NOT NULL,
-                payload TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS raft_applied_commands (
-                log_index INTEGER PRIMARY KEY,
-                term INTEGER NOT NULL,
-                command_type TEXT NOT NULL,
-                payload TEXT NOT NULL
-            );
-        """)
-        # Upgrade databases created by the previous hard-state-only version.
-        columns = {row[1] for row in db.execute("PRAGMA table_info(raft_hard_state)")}
-        if "commit_index" not in columns:
-            db.execute("ALTER TABLE raft_hard_state ADD COLUMN commit_index INTEGER NOT NULL DEFAULT 0")
-        if "last_applied" not in columns:
-            db.execute("ALTER TABLE raft_hard_state ADD COLUMN last_applied INTEGER NOT NULL DEFAULT 0")
+        if not self._initialized:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS raft_hard_state (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                    current_term INTEGER NOT NULL CHECK(current_term>=0),
+                    voted_for TEXT,
+                    commit_index INTEGER NOT NULL DEFAULT 0 CHECK(commit_index>=0),
+                    last_applied INTEGER NOT NULL DEFAULT 0 CHECK(last_applied>=0)
+                );
+                INSERT OR IGNORE INTO raft_hard_state(singleton,current_term,voted_for) VALUES(1,0,NULL);
+                CREATE TABLE IF NOT EXISTS raft_log (
+                    log_index INTEGER PRIMARY KEY CHECK(log_index>=1),
+                    term INTEGER NOT NULL CHECK(term>=1),
+                    command_type TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS raft_applied_commands (
+                    log_index INTEGER PRIMARY KEY,
+                    term INTEGER NOT NULL,
+                    command_type TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                );
+            """)
+            # Upgrade databases created by the previous hard-state-only version.
+            columns = {row[1] for row in db.execute("PRAGMA table_info(raft_hard_state)")}
+            if "commit_index" not in columns:
+                db.execute("ALTER TABLE raft_hard_state ADD COLUMN commit_index INTEGER NOT NULL DEFAULT 0")
+            if "last_applied" not in columns:
+                db.execute("ALTER TABLE raft_hard_state ADD COLUMN last_applied INTEGER NOT NULL DEFAULT 0")
+            self._initialized = True
         return db
 
     @staticmethod

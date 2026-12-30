@@ -125,6 +125,45 @@ def make_member(
     return member, member_store
 
 
+@pytest.mark.asyncio
+async def test_pre_vote_is_denied_after_recent_leader_heartbeat():
+    network = MockNetwork()
+    clock = FakeClock()
+    member, store = make_member(
+        network,
+        "node-1",
+        ("node-2", "node-3"),
+        clock=clock,
+    )
+
+    await member.receive_append_entries(
+        AppendEntriesRequest(
+            term=1,
+            leader_id="node-2",
+            prev_log_index=0,
+            prev_log_term=0,
+            entries=(),
+            leader_commit=0,
+        )
+    )
+    saved_state_count = len(store.saved)
+
+    response = await member.receive_request_vote(
+        VoteRequest(
+            term=2,
+            candidate_id="node-3",
+            last_log_index=0,
+            last_log_term=0,
+            pre_vote=True,
+        )
+    )
+
+    assert response.pre_vote is True
+    assert response.vote_granted is False
+    assert member.diagnostic_status().current_term == 1
+    assert len(store.saved) == saved_state_count
+
+
 async def start_all(*members: RaftElection) -> None:
     for member in members:
         await member.start()
@@ -176,7 +215,7 @@ async def test_candidate_does_not_lead_without_majority() -> None:
     await start_all(a, b, c)
     try:
         assert not await a.campaign()
-        assert a.status().role is RaftRole.CANDIDATE
+        assert a.status().role is RaftRole.FOLLOWER
         assert a.status().leader_id is None
     finally:
         await stop_all(a, b, c)
@@ -314,3 +353,52 @@ async def test_append_entries_persists_log_entries() -> None:
         assert (await member._store.get_entry(1)).command_type == "x"
     finally:
         await member.stop()
+
+
+@pytest.mark.asyncio
+async def test_new_leader_noop_commits_inherited_previous_term_entries() -> None:
+    """A current-term no-op commits the inherited log prefix on a quorum."""
+    network = MockNetwork()
+    inherited = LogEntry(
+        index=1,
+        term=3,
+        command_type="previous_term_command",
+        payload={"operation_id": "previous-term-001"},
+    )
+
+    stores = {
+        member_id: MockStore(
+            PersistentRaftState(
+                current_term=4,
+                voted_for=None,
+                last_log_index=1,
+                last_log_term=3,
+                commit_index=0,
+                last_applied=0,
+            )
+        )
+        for member_id in ("a", "b", "c")
+    }
+    for store in stores.values():
+        store.log[1] = inherited
+
+    a, _ = make_member(network, "a", ("b", "c"), stores["a"])
+    b, _ = make_member(network, "b", ("a", "c"), stores["b"])
+    c, _ = make_member(network, "c", ("a", "b"), stores["c"])
+    await start_all(a, b, c)
+    try:
+        assert await a.campaign()
+
+        # The no-op is at index 2 in term 5. Its quorum commitment also
+        # commits and applies the inherited entry at index 1.
+        for member_id, store in stores.items():
+            assert store.state.current_term == 5
+            assert store.state.commit_index == 2
+            assert store.state.last_applied == 2
+            assert store.log[1] == inherited
+            noop = store.log[2]
+            assert noop.term == 5
+            assert noop.command_type == "__raft_noop__"
+            assert noop.payload == {}
+    finally:
+        await stop_all(a, b, c)

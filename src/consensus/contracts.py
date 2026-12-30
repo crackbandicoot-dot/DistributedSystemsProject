@@ -26,11 +26,13 @@ class VoteRequest(RaftMessage):
     candidate_id: str = Field(min_length=1)
     last_log_index: int = Field(ge=0)
     last_log_term: int = Field(ge=0)
+    pre_vote: bool = False
 
 
 class VoteResponse(RaftMessage):
     term: int = Field(ge=0)
     vote_granted: bool
+    pre_vote: bool = False
 
 
 class LogEntry(RaftMessage):
@@ -130,6 +132,7 @@ class RaftStore(Protocol):
     async def append_entries(self, prev_log_index: int, prev_log_term: int, entries: tuple[LogEntry, ...]) -> AppendResult: ...
     async def save_commit_index(self, index: int) -> None: ...
     async def apply_committed(self, through_index: int) -> tuple[LogEntry, ...]: ...
+    async def get_applied_commands(self, start_index: int = 1) -> tuple[LogEntry, ...]: ...
 
 
 @runtime_checkable

@@ -99,6 +99,9 @@ services:
       PYTHONPATH: /app/src
       PYTHONUNBUFFERED: "1"
 
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
     depends_on:
       raft-1:
         condition: service_healthy

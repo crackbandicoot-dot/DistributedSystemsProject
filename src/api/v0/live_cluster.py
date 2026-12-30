@@ -3,7 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from consensus.contracts import RaftDiagnosticStatus
+from consensus.contracts import LogEntry, RaftDiagnosticStatus
 from consensus.election import NoQuorumError, NotLeaderError
 from api.v0.raft import get_raft_participant
 
@@ -38,6 +38,13 @@ class RaftTestProposalResponse(BaseModel):
     command_type: str
 
 
+class RaftTestLogResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    entries: tuple[LogEntry, ...]
+    applied: tuple[LogEntry, ...]
+
+
 class RaftTestProposalError(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -57,6 +64,30 @@ async def raft_status(request: Request) -> RaftDiagnosticStatus:
     """Return the local participant's current Raft state."""
     raft = get_raft_participant(request)
     return raft.diagnostic_status()
+
+
+@raft_test_router.get(
+    "/test/log",
+    response_model=RaftTestLogResponse,
+)
+async def raft_test_log(request: Request) -> RaftTestLogResponse:
+    """Expose persisted log and applied journal for Docker integration tests."""
+    raft = get_raft_participant(request)
+    store = getattr(request.app.state, "raft_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Raft store is unavailable",
+        )
+
+    state = raft.diagnostic_status()
+    entries = (
+        await store.get_entries(1, state.last_log_index)
+        if state.last_log_index
+        else ()
+    )
+    applied = await store.get_applied_commands(1)
+    return RaftTestLogResponse(entries=entries, applied=applied)
 
 
 @raft_test_router.post(

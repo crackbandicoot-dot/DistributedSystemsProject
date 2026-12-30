@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import pytest
 
-from consensus import AppendEntriesRequest, RaftConfig, RaftElection, RaftRole
+from consensus import AppendEntriesRequest, LogEntry, RaftConfig, RaftElection, RaftRole, VoteRequest
 from consensus.storage import SQLiteRaftStore
 
 
@@ -39,25 +40,27 @@ async def test_three_node_cluster_replicates_commits_and_recovers(tmp_path):
     await asyncio_gather_start(members)
     try:
         assert await members["a"].campaign()
+        # Index 1 is the leader's internal current-term no-op. The first
+        # application command therefore follows it at index 2.
         entry = await members["a"].propose("job.create", {"job_id": "job-1"})
-        assert entry.index == 1
-        assert (await stores["a"].load()).commit_index == 1
-        assert (await stores["a"].load()).last_applied == 1
+        assert entry.index == 2
+        assert (await stores["a"].load()).commit_index == 2
+        assert (await stores["a"].load()).last_applied == 2
 
         # The next heartbeat carries the newly advanced leader_commit to followers.
-        import asyncio
         for _ in range(50):
             states = {member_id: await stores[member_id].load() for member_id in ("b", "c")}
-            if all(state.last_applied == 1 for state in states.values()):
+            if all(state.last_applied == 2 for state in states.values()):
                 break
             await asyncio.sleep(0.02)
         for member_id in ("b", "c"):
             state = await stores[member_id].load()
-            assert state.last_log_index == 1
-            assert state.commit_index == 1
-            assert state.last_applied == 1
+            assert state.last_log_index == 2
+            assert state.commit_index == 2
+            assert state.last_applied == 2
             applied = await stores[member_id].get_applied_commands(1)
-            assert applied[0].payload == {"job_id": "job-1"}
+            assert applied[0].command_type == "__raft_noop__"
+            assert applied[1].payload == {"job_id": "job-1"}
 
         # A fresh participant using the same database restores the durable log.
         recovered = RaftElection(
@@ -67,7 +70,7 @@ async def test_three_node_cluster_replicates_commits_and_recovers(tmp_path):
         try:
             restored = recovered.status()
             assert restored.current_term == 1
-            assert (await stores["b"].load()).last_log_index == 1
+            assert (await stores["b"].load()).last_log_index == 2
         finally:
             await recovered.stop()
     finally:
@@ -125,7 +128,11 @@ async def test_proposal_without_quorum_is_not_committed(tmp_path):
         from consensus import NoQuorumError
         with pytest.raises(NoQuorumError):
             await members["a"].propose("job.create", {"job_id": "uncommitted"})
-        assert (await members["a"]._store.load()).commit_index == 0
+        # The leadership no-op was committed before the partition. The
+        # subsequent application proposal must remain uncommitted.
+        state = await members["a"]._store.load()
+        assert state.commit_index == 1
+        assert state.last_applied == 1
     finally:
         await asyncio_gather_stop(members)
 
@@ -222,3 +229,57 @@ async def test_follower_does_not_commit_entries_beyond_matched_prefix(tmp_path):
 
     assert len(applied) == 1
     assert applied[0].index == 1
+
+@pytest.mark.asyncio
+async def test_split_vote_regression(tmp_path):
+    from consensus import LogEntry, VoteRequest
+
+    network = Network()
+    stores = {}
+    members = {}
+
+    entries_a = tuple(
+        LogEntry(index=i, term=251, command_type="test", payload={"index": i})
+        for i in range(1, 52)
+    )
+    entries_b = tuple(
+        LogEntry(index=i, term=251, command_type="test", payload={"index": i})
+        for i in range(1, 53)
+    )
+
+    for member_id, peer_id in (("a", "b"), ("b", "a")):
+        store = SQLiteRaftStore(tmp_path / f"{member_id}.db")
+        entries = entries_a if member_id == "a" else entries_b
+        assert (await store.append_entries(0, 0, entries)).success
+        term, vote = (272, "a") if member_id == "a" else (273, "b")
+        await store.save_hard_state(term, vote)
+
+        member = RaftElection(
+            RaftConfig(member_id, (peer_id,), rpc_timeout=0.5),
+            store,
+            network.transport(member_id),
+        )
+        members[member_id] = member
+        stores[member_id] = store
+        network.members[member_id] = member
+
+    await asyncio_gather_start(members)
+    try:
+        response = await members["a"].receive_request_vote(
+            VoteRequest(
+                term=274,
+                candidate_id="b",
+                last_log_index=52,
+                last_log_term=251,
+            )
+        )
+        assert response.vote_granted
+
+        state = await stores["a"].load()
+        assert state.current_term == 274
+        assert state.voted_for == "b"
+
+        assert await members["b"].campaign()
+        assert members["b"].status().role is RaftRole.LEADER
+    finally:
+        await asyncio_gather_stop(members)

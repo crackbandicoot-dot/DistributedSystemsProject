@@ -19,7 +19,7 @@ handler.setFormatter(ColoredFormatter())
 logging.root.handlers = [handler]
 logging.root.setLevel(logging.WARNING)  # keep third-party libs quiet
 
-for name in ("api", "services", "infra", "core"):
+for name in ("api", "services", "infra", "core", "consensus"):
     logging.getLogger(name).setLevel(logging.DEBUG)
 
 logger = logging.getLogger(__name__)
