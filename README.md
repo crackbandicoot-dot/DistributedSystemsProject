@@ -1,26 +1,25 @@
 # Distributed Job Orchestrator
 
-Un orquestador de trabajos sobre un clúster Ray. Recibe trabajos por una API REST, decide en qué nodo corre cada instancia y las ejecuta como contenedores Docker. Incluye un CLI llamado `jobctl`.
+Un orquestador de trabajos sobre un clúster con **heads replicados por Raft** y **workers que hablan HTTP**. Recibe trabajos por una API REST, decide en qué nodo corre cada instancia y las ejecuta como contenedores Docker. Incluye un CLI llamado `jobctl`.
 
 > Es un prototipo. El escalado hacia abajo (cancelar instancias en ejecución) todavía no está implementado.
 
 ## Cómo funciona
 
-- **head**: nodo de Ray sin CPUs. Ejecuta la API FastAPI y el bucle del orquestador.
-- **worker**: nodos de Ray que ejecutan los contenedores. Cada uno corre su propio daemon de Docker.
-- **API**: expone `/api/v0/jobs` y `/api/v0/nodes` en el puerto 8000. Documentación en `/docs`.
-- **Dashboard de Ray**: puerto 8265.
-- **Base de datos**: SQLite, en `/data/app.db` dentro del contenedor.
+- **heads** (5 réplicas): cada head corre la API FastAPI en el puerto 8000 y el bucle del orquestador. Están coordinados por Raft (`RAFT_MEMBER_ID` / `RAFT_PEERS`), de modo que comparten una única vista del estado y sobreviven a la caída de alguno de ellos. Cada uno persiste su copia de SQLite en su propio volumen (`headN_data:/data`).
+- **workers**: corren su propio daemon de Docker y exponen una API HTTP en el puerto 9000. Se registran contra los heads (`HEAD_URLS`) y envían heartbeats; los heads les envían el estado deseado y les consultan qué contenedores tienen realmente.
+- **API**: expuesta en los puertos 8000–8004 del host (mapeados al 8000 interno de cada head). Documentación en `/docs`.
+- **Base de datos**: SQLite por head, en `/data/app.db`, persistido en el volumen de cada réplica.
 
 ### El ciclo, a grandes rasgos
 
 Un trabajo enviado por la API se guarda como una *submission* con tantas *instancias* pendientes como réplicas se pidan. Después, cada 10 segundos, el orquestador hace un ciclo (un *tick*) con tres pasos:
 
-1. **Reconciliar**: consulta a Ray qué nodos existen y si están vivos, y pregunta a cada nodo qué contenedores tiene realmente. Con eso actualiza lo guardado: instancias que ya corren, que terminaron, o que vuelven a pendientes si su nodo dejó de estar disponible.
-2. **Reenviar el estado deseado**: a cada nodo vivo le envía la lista completa de instancias que deberían estar corriendo en él. Como siempre es la lista completa, si un mensaje se pierde el siguiente lo corrige.
-3. **Asignar**: cada instancia pendiente se asigna a un nodo vivo con CPU y memoria libres suficientes, respetando el nodo fijado si lo hay.
+1. **Reconciliar**: consulta a cada worker registrado si sigue vivo y qué contenedores tiene realmente. Con eso actualiza lo guardado: instancias que ya corren, que terminaron, o que vuelven a pendientes si su nodo dejó de estar disponible.
+2. **Reenviar el estado deseado**: a cada worker vivo le envía la lista completa de instancias que deberían estar corriendo en él. Como siempre es la lista completa, si un mensaje se pierde el siguiente lo corrige.
+3. **Asignar**: cada instancia pendiente se asigna a un worker vivo con CPU y memoria libres suficientes, respetando el nodo fijado si lo hay.
 
-Un nodo nuevo, o uno que vuelve a estar disponible, pasa primero por una cuarentena: se le ordena no tener nada corriendo y solo recibe trabajo cuando está limpio.
+Un worker nuevo, o uno que vuelve a estar disponible, pasa primero por una cuarentena: se le ordena no tener nada corriendo y solo recibe trabajo cuando está limpio.
 
 El ciclo de vida de una instancia es: `pending` → `starting` → `running` → `finished`. Por eso un trabajo puede tardar uno o dos ciclos en verse como `running`.
 
@@ -39,7 +38,7 @@ source .venv/bin/activate
 
 ## 2. Crear la imagen de prueba
 
-El entrypoint carga automáticamente `tests/fixtures/images/test_image.tar` en el Docker de cada nodo. Ese archivo hay que crearlo una vez:
+El entrypoint carga automáticamente `tests/fixtures/images/test_image.tar` en el Docker de cada worker. Ese archivo hay que crearlo una vez:
 
 ```bash
 docker build -t test_image:latest tests/fixtures/images
@@ -52,40 +51,124 @@ La imagen es Python 3.12 con `fish`. Si el `.tar` no existe, el sistema arranca 
 
 ### Opción A: Sin Docker Compose
 
-Cada nodo es un contenedor independiente, conectados por una red compartida.
+Cada head y cada worker es un contenedor independiente, conectados por una red compartida.
+
+#### 1. Construir las imágenes
 
 ```bash
-# 1. Construir la imagen del proyecto
-docker build -t orchestrator:latest .
-
-# 2. Crear una red para que los workers encuentren al head por nombre
-docker network create orchestrator-net
-
-# 3. Levantar el head
-docker run -d --name head --hostname head \
-  --network orchestrator-net --privileged --shm-size=2gb \
-  -p 8000:8000 -p 8265:8265 \
-  -v "$(pwd)":/app \
-  orchestrator:latest \
-  bash -c "ray start --head --port=6379 --dashboard-host=0.0.0.0 --num-cpus=0 \
-           && uvicorn main:api --host 0.0.0.0 --port 8000"
-
-# 4. Levantar uno o más workers (cambia el nombre en cada uno)
-docker run -d --name worker1 \
-  --network orchestrator-net --privileged --shm-size=2gb \
-  -v "$(pwd)":/app \
-  orchestrator:latest \
-  ray start --address=head:6379 --num-cpus=2 --block
+docker build -f Dockerfile.raft -t orchestrator-head .
+docker build -t orchestrator-worker .
 ```
 
-Repite el paso 4 con `worker2`, `worker3`, etc. Logs: `docker logs -f head`.
-
-Para apagar todo:
+#### 2. Crear una red para que los nodos se encuentren por nombre
 
 ```bash
-docker rm -f head worker1 worker2
+docker network create orchestrator-net
+```
+
+#### 3. Levantar los 5 heads
+
+Cada head necesita:
+
+- un `--name` / `--hostname` distinto,
+- un `RAFT_MEMBER_ID` único,
+- un `RAFT_PEERS` con los otros cuatro heads,
+- un puerto del host distinto (`8000`…`8004`),
+- su propio volumen de datos (`headN_data:/data`).
+
+```bash
+docker run -d --name head1 --hostname head1 \
+  --network orchestrator-net \
+  -p 8000:8000 \
+  -v head1_data:/data \
+  -e RAFT_MEMBER_ID=head1 \
+  -e RAFT_PEERS='{"head2":"http://head2:8000","head3":"http://head3:8000","head4":"http://head4:8000","head5":"http://head5:8000"}' \
+  orchestrator-head
+
+docker run -d --name head2 --hostname head2 \
+  --network orchestrator-net \
+  -p 8001:8000 \
+  -v head2_data:/data \
+  -e RAFT_MEMBER_ID=head2 \
+  -e RAFT_PEERS='{"head1":"http://head1:8000","head3":"http://head3:8000","head4":"http://head4:8000","head5":"http://head5:8000"}' \
+  orchestrator-head
+
+docker run -d --name head3 --hostname head3 \
+  --network orchestrator-net \
+  -p 8002:8000 \
+  -v head3_data:/data \
+  -e RAFT_MEMBER_ID=head3 \
+  -e RAFT_PEERS='{"head1":"http://head1:8000","head2":"http://head2:8000","head4":"http://head4:8000","head5":"http://head5:8000"}' \
+  orchestrator-head
+
+docker run -d --name head4 --hostname head4 \
+  --network orchestrator-net \
+  -p 8003:8000 \
+  -v head4_data:/data \
+  -e RAFT_MEMBER_ID=head4 \
+  -e RAFT_PEERS='{"head1":"http://head1:8000","head2":"http://head2:8000","head3":"http://head3:8000","head5":"http://head5:8000"}' \
+  orchestrator-head
+
+docker run -d --name head5 --hostname head5 \
+  --network orchestrator-net \
+  -p 8004:8000 \
+  -v head5_data:/data \
+  -e RAFT_MEMBER_ID=head5 \
+  -e RAFT_PEERS='{"head1":"http://head1:8000","head2":"http://head2:8000","head3":"http://head3:8000","head4":"http://head4:8000"}' \
+  orchestrator-head
+```
+
+> Si la imagen `orchestrator-head` no arranca la API por defecto, agregá al final de cada `docker run`:
+> `uvicorn main:api --host 0.0.0.0 --port 8000`
+
+#### 4. Levantar uno o más workers
+
+El worker debe apuntar a todos los heads mediante `HEAD_URLS`, tener Docker privilegiado y montar el proyecto en `/app`.
+
+```bash
+docker run -d --name worker1 --hostname worker1 \
+  --network orchestrator-net \
+  --privileged \
+  -v "$(pwd)":/app \
+  -e HEAD_URLS=http://head1:8000,http://head2:8000,http://head3:8000,http://head4:8000,http://head5:8000 \
+  -e WORKER_CPUS=2 \
+  -e WORKER_MEMORY_BYTES=2147483648 \
+  orchestrator-worker \
+  uvicorn worker.main:api --host 0.0.0.0 --port 9000
+```
+
+Para agregar más workers, repetí el comando cambiando `--name worker1 --hostname worker1` por `worker2`, `worker3`, etc.
+
+#### 5. Comprobar que está vivo
+
+```bash
+curl http://localhost:8000/api/v0/nodes
+# o contra cualquiera de los otros heads: 8001, 8002, 8003, 8004
+```
+
+Los nodos aparecen tras uno o dos ciclos. Primero salen como `cleaning` (cuarentena) y pasan a `available` cuando están limpios.
+
+Logs:
+
+```bash
+docker logs -f head1
+docker logs -f worker1
+```
+
+#### 6. Apagar todo
+
+```bash
+docker rm -f head1 head2 head3 head4 head5 worker1
 docker network rm orchestrator-net
 ```
+
+Los volúmenes `head1_data`…`head5_data` siguen existiendo aunque borres los contenedores. Si querés borrar también el estado persistido:
+
+```bash
+docker volume rm head1_data head2_data head3_data head4_data head5_data
+```
+
+---
 
 ### Opción B: Con Docker Compose
 
@@ -99,6 +182,18 @@ Para más de un worker:
 
 ```bash
 docker compose up --build --scale worker=3
+```
+
+Para apagar todo:
+
+```bash
+docker compose down
+```
+
+Si querés conservar los volúmenes de datos entre corridas, no uses `-v`. Si querés borrar también el estado persistido:
+
+```bash
+docker compose down -v
 ```
 
 ### Comprobar que está vivo
@@ -118,7 +213,7 @@ cd src
 python -m cli.main --help
 ```
 
-La URL de la API se cambia con `JOBCTL_API_URL` (por defecto `http://localhost:8000/api/v0`).
+La URL de la API se cambia con `JOBCTL_API_URL` (por defecto `http://localhost:8000/api/v0`). Con los heads replicados podés apuntar a cualquiera de ellos (`8000`…`8004`).
 
 **Enviar un trabajo** (devuelve el id):
 
@@ -138,27 +233,18 @@ python -m cli.main nodes list
 
 `status` muestra lo deseado frente a lo observado, cada instancia con su nodo y estado, y el stdout y stderr de las que terminaron.
 
-**Escalar** (por ahora solo hacia arriba):
+**Escalar**
 
 ```bash
 python -m cli.main scale <job_id> --replicas 3
 ```
 
-## Estado actual y limitaciones
-
-- El escalado hacia abajo y `delete` (que equivale a escalar a 0) no están implementados todavía. Cancelar instancias en ejecución exige coordinar la concurrencia con el scheduler, y se dejó para una versión posterior.
-- El flujo básico se verificó manualmente: levantar el clúster, registrar los nodos, enviar un trabajo, ver cómo pasa a `running` y consultar su resultado con el CLI.
-- `tests/end2end/job_is_executed.fish` usa la ruta `/api/v1` y campos de una versión anterior, pendiente de actualizar.
-- El estado vive en SQLite dentro del contenedor del head, por lo que se pierde si se destruye el contenedor sin un volumen.
-
 ## Decisiones de diseño y trabajo futuro
 
-Este prototipo se construyó sobre Ray y Python, como pedían los requisitos del proyecto. Ray ofrece de serie varias capacidades (gestión de nodos, ubicación de tareas, transporte), y el prototipo implementa su propia capa de orquestación por encima. Eso permitió estudiar el problema completo: asignación de recursos, reconciliación del estado deseado frente al observado y tolerancia a la caída de nodos. A cambio, algunas responsabilidades quedaron repartidas entre las dos capas, y esa coordinación añadió complejidad.
+Esta versión abandonó Ray e implementó su propia arquitectura: **heads replicados por Raft** para tener alta disponibilidad y una única vista del estado, y **workers con API HTTP** que se registran ellos mismos contra los heads (`HEAD_URLS`) y reportan su capacidad (`WORKER_CPUS`, `WORKER_MEMORY_BYTES`). Así el orquestador controla de punta a punta la disponibilidad de los nodos, el envío del estado deseado y la reconciliación, sin depender de la capa de ubicación de tareas de Ray.
 
-Como línea de trabajo futura, se plantea una versión nativa en **C#** que integre estas ideas de forma más directa:
+Líneas de trabajo futuro que siguen abiertas:
 
-- **Control completo de los nodos**: cada nodo se registraría en el orquestador mediante endpoints propios y enviaría un *heartbeat* periódico indicando que está vivo y qué recursos tiene, de modo que el orquestador decida por sí mismo la disponibilidad.
 - **SDK de Docker en lugar de subprocesos**: hoy cada acción lanza un proceso `docker` y procesa su salida. Usar el SDK permitiría hablar directamente con el daemon, con un manejo de errores más preciso.
-- **Escalado hacia abajo**: implementarlo de forma segura, de manera que solo el ciclo del orquestador modifique estados y la API se limite a registrar la intención.
 - **Puntuación de nodos**: hoy cualquier nodo válido recibe el mismo puntaje. Se podría repartir o compactar la carga según los recursos libres.
 - **Menos consultas a la base de datos** y **reintentos con backoff** para instancias fallidas.
