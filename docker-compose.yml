@@ -9,7 +9,7 @@ services:
     <<: *head
     environment:
       RAFT_MEMBER_ID: head1
-      RAFT_PEERS: '{"head2":"http://head2:8000","head3":"http://head3:8000"}'
+      RAFT_PEERS: '{"head2":"http://head2:8000","head3":"http://head3:8000","head4":"http://head4:8000","head5":"http://head5:8000"}'
     ports: ["8000:8000"]
     volumes: ["head1_data:/data"]
 
@@ -17,7 +17,7 @@ services:
     <<: *head
     environment:
       RAFT_MEMBER_ID: head2
-      RAFT_PEERS: '{"head1":"http://head1:8000","head3":"http://head3:8000"}'
+      RAFT_PEERS: '{"head1":"http://head1:8000","head3":"http://head3:8000","head4":"http://head4:8000","head5":"http://head5:8000"}'
     ports: ["8001:8000"]
     volumes: ["head2_data:/data"]
 
@@ -25,18 +25,34 @@ services:
     <<: *head
     environment:
       RAFT_MEMBER_ID: head3
-      RAFT_PEERS: '{"head1":"http://head1:8000","head2":"http://head2:8000"}'
+      RAFT_PEERS: '{"head1":"http://head1:8000","head2":"http://head2:8000","head4":"http://head4:8000","head5":"http://head5:8000"}'
     ports: ["8002:8000"]
     volumes: ["head3_data:/data"]
+
+  head4:
+    <<: *head
+    environment:
+      RAFT_MEMBER_ID: head4
+      RAFT_PEERS: '{"head1":"http://head1:8000","head2":"http://head2:8000","head3":"http://head3:8000","head5":"http://head5:8000"}'
+    ports: ["8003:8000"]
+    volumes: ["head4_data:/data"]
+
+  head5:
+    <<: *head
+    environment:
+      RAFT_MEMBER_ID: head5
+      RAFT_PEERS: '{"head1":"http://head1:8000","head2":"http://head2:8000","head3":"http://head3:8000","head4":"http://head4:8000"}'
+    ports: ["8004:8000"]
+    volumes: ["head5_data:/data"]
 
   worker:
     build: .
     command: uvicorn worker.main:api --host 0.0.0.0 --port 9000
     environment:
-      HEAD_URLS: http://head1:8000,http://head2:8000,http://head3:8000
+      HEAD_URLS: http://head1:8000,http://head2:8000,http://head3:8000,http://head4:8000,http://head5:8000
       WORKER_CPUS: "2"
       WORKER_MEMORY_BYTES: "2147483648"
-    depends_on: [head1, head2, head3]
+    depends_on: [head1, head2, head3, head4, head5]
     privileged: true
     volumes:
       - .:/app
@@ -45,3 +61,5 @@ volumes:
   head1_data:
   head2_data:
   head3_data:
+  head4_data:
+  head5_data:
