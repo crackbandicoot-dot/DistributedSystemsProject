@@ -1,24 +1,47 @@
+x-head: &head
+  build:
+    context: .
+    dockerfile: Dockerfile.raft
+  image: orchestrator-head
+
 services:
-  head:
-    build: .
-    command: uvicorn main:api --host 0.0.0.0 --port 8000
-    privileged: true
-    ports:
-      - "8000:8000"
-    volumes:
-      - .:/app
-      - raft_data:/data
+  head1:
+    <<: *head
+    environment:
+      RAFT_MEMBER_ID: head1
+      RAFT_PEERS: '{"head2":"http://head2:8000","head3":"http://head3:8000"}'
+    ports: ["8000:8000"]
+    volumes: ["head1_data:/data"]
+
+  head2:
+    <<: *head
+    environment:
+      RAFT_MEMBER_ID: head2
+      RAFT_PEERS: '{"head1":"http://head1:8000","head3":"http://head3:8000"}'
+    ports: ["8001:8000"]
+    volumes: ["head2_data:/data"]
+
+  head3:
+    <<: *head
+    environment:
+      RAFT_MEMBER_ID: head3
+      RAFT_PEERS: '{"head1":"http://head1:8000","head2":"http://head2:8000"}'
+    ports: ["8002:8000"]
+    volumes: ["head3_data:/data"]
 
   worker:
     build: .
     command: uvicorn worker.main:api --host 0.0.0.0 --port 9000
     environment:
-      HEAD_URL: http://head:8000
+      HEAD_URLS: http://head1:8000,http://head2:8000,http://head3:8000
       WORKER_CPUS: "2"
       WORKER_MEMORY_BYTES: "2147483648"
-    depends_on:
-      - head
+    depends_on: [head1, head2, head3]
     privileged: true
     volumes:
       - .:/app
-      
+
+volumes:
+  head1_data:
+  head2_data:
+  head3_data:

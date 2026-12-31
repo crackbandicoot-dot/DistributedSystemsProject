@@ -12,11 +12,12 @@ from core.dtos.transport import DesiredStateMessage, Heartbeat
 from core.models.instances import Instance
 from worker.agent import NodeAgent
 
+
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
-HEAD_URL = os.getenv("HEAD_URL", "http://head:8000")
+HEAD_URLS = os.getenv("HEAD_URLS", "http://head:8000").split(",")
 PORT = int(os.getenv("WORKER_PORT", "9000"))
 INTERVAL = 3.0
 TOTAL_RESOURCES = {
@@ -30,17 +31,21 @@ TOTAL_RESOURCES = {
 agent = NodeAgent()
 
 
+async def send_heartbeat(client: httpx.AsyncClient, url: str, body: dict) -> None:
+    try:
+        response = await client.post(f"{url}/api/v0/cluster/heartbeat", json=body)
+        response.raise_for_status()
+    except httpx.HTTPError as e:
+        logger.warning("heartbeat to %s failed: %s", url, e)
+
+
 async def heartbeat_loop() -> None:
-    beat = Heartbeat(node_id=socket.gethostname(), port=PORT, total_resources=TOTAL_RESOURCES)
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    body = Heartbeat(
+        node_id=socket.gethostname(), port=PORT, total_resources=TOTAL_RESOURCES
+    ).model_dump(mode="json")
+    async with httpx.AsyncClient(timeout=2.0) as client:
         while True:
-            try:
-                response = await client.post(
-                    f"{HEAD_URL}/api/v0/cluster/heartbeat", json=beat.model_dump(mode="json")
-                )
-                response.raise_for_status()
-            except httpx.HTTPError as e:
-                logger.warning("heartbeat failed: %s", e)
+            await asyncio.gather(*(send_heartbeat(client, url, body) for url in HEAD_URLS))
             await asyncio.sleep(INTERVAL)
 
 
